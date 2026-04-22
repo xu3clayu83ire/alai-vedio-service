@@ -1,0 +1,5 @@
+.source/*.mp4
+.github/**
+!.github/prompts/
+!.github/prompts/feature-library/
+!.github/prompts/feature-library/**
