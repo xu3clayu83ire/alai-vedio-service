@@ -1,11 +1,14 @@
-// StorageStack — Phase 1 MVP
-// 第一階段儲存層：S3 來源桶（生命週期 1 天）+ S3 公開輸出桶
+// StorageStack — Phase 1 (extended in Phase 2)
+// 第一階段儲存層（第二階段擴充）：S3 來源桶（生命週期 1 天）+ S3 公開輸出桶
 // Referenced policy: core-policies/cloud-cdk.md §3.2 (encryption, least-privilege, removal policy)
 // Referenced feature: feature-library/vedio-service-step1/feature-prompt.md §3.3, §4
+// Phase 2 addition: wireEventNotification() wires S3 → SQS without creating a cross-stack cycle
+// 第二階段新增：wireEventNotification() 連結 S3 → SQS，同時避免跨 Stack 循環依賴
 
 import * as cdk from 'aws-cdk-lib';
 import {
   aws_s3 as s3,
+  aws_sqs as sqs,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 
@@ -103,6 +106,40 @@ export class StorageStack extends cdk.Stack {
       value: this.publicBucket.bucketName,
       description: 'S3 Public Bucket — processed thumbnails and video outputs',
       exportName: 'VedioServiceStep1-PublicBucketName',
+    });
+  }
+
+  // ── Phase 2: Wire S3 Event Notification → SQS ──────────────────────────────
+  // Called from app.ts after DataStack is created.
+  // Placing this in StorageStack avoids a CDK cross-stack circular dependency:
+  //   DataStack (queue) → StorageStack (bucket) would be a cycle if DataStack also
+  //   called addEventNotification on the bucket (which lives in StorageStack).
+  //
+  // 在 app.ts 中於 DataStack 建立後呼叫此方法。
+  // 將通知連結放在 StorageStack 中可避免 CDK 跨 Stack 循環依賴：
+  //   若 DataStack 直接呼叫 addEventNotification，
+  //   會在 StorageStack 中產生對 DataStack Queue ARN 的引用，形成循環。
+  //
+  // feature-library/vedio-service-step2/feature-prompt.md §6
+  public wireEventNotification(videoQueue: sqs.IQueue): void {
+    // Use L1 escape hatch to write NotificationConfiguration directly on the bucket.
+    // This prevents CDK from auto-creating a QueuePolicy in DataStack that references
+    // the bucket ARN — which would create a DataStack→StorageStack cycle.
+    // 使用 L1 escape hatch 直接將通知設定寫入 Bucket 的 CloudFormation 屬性，
+    // 避免 CDK 在 DataStack 自動建立引用 bucket ARN 的 QueuePolicy（造成循環依賴）。
+    const cfnBucket = this.sourceBucket.node.defaultChild as s3.CfnBucket;
+    cfnBucket.addPropertyOverride('NotificationConfiguration', {
+      QueueConfigurations: [
+        {
+          Event: 's3:ObjectCreated:*',
+          Filter: {
+            S3Key: {
+              Rules: [{ Name: 'prefix', Value: 'uploads/' }],
+            },
+          },
+          Queue: videoQueue.queueArn,
+        },
+      ],
     });
   }
 }

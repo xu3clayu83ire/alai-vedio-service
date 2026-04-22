@@ -1,138 +1,236 @@
-// VideoProcessor Lambda Handler — Phase 1 MVP
-// VideoProcessor Lambda 處理器 — 第一階段 MVP
+// VideoProcessor Lambda Handler — Phase 2: SQS + DynamoDB
+// VideoProcessor Lambda 處理器 — 第二階段：SQS + DynamoDB
 //
-// Purpose: Download .mp4 from S3 source bucket, extract thumbnail via FFmpeg,
-//          upload thumbnail.jpg to S3 public bucket.
-// 目的：從 S3 來源桶下載 .mp4，透過 FFmpeg 提取縮圖，
-//      將 thumbnail.jpg 上傳至 S3 公開桶。
+// Purpose: Consume SQS messages (each wrapping an S3 ObjectCreated event),
+//          download the .mp4 from S3 source bucket, extract thumbnail via FFmpeg,
+//          upload thumbnail.jpg to S3 public bucket, and persist status to DynamoDB.
+//
+// 目的：消費 SQS 訊息（每則包含 S3 ObjectCreated 事件），從 S3 來源桶下載 .mp4，
+//      透過 FFmpeg 提取縮圖，將 thumbnail.jpg 上傳至 S3 公開桶，並將狀態持久化至 DynamoDB。
 //
 // FFmpeg binary: /opt/bin/ffmpeg (provided by FFmpeg Lambda Layer)
 // FFmpeg binary：/opt/bin/ffmpeg（由 FFmpeg Lambda Layer 提供）
 //
-// Referenced feature: feature-library/vedio-service-step1/feature-prompt.md §3, §4, §5
+// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md §3, §4, §5, §6
 
+import type { SQSEvent, SQSRecord } from 'aws-lambda';
 import {
   S3Client,
   GetObjectCommand,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { execFileSync } from 'child_process';
 import { createWriteStream, readFileSync, unlinkSync, existsSync } from 'fs';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 
 const s3 = new S3Client({});
+const ddbClient = new DynamoDBClient({});
+// DocumentClient marshals JS objects to/from DynamoDB AttributeValues automatically
+// DocumentClient 自動轉換 JS 物件與 DynamoDB AttributeValues
+const ddb = DynamoDBDocumentClient.from(ddbClient);
 
 // Lambda environment variables — set by CDK BackendStack
 // Lambda 環境變數，由 CDK BackendStack 設定
 const OUTPUT_BUCKET = process.env.OUTPUT_BUCKET!;
+const TABLE_NAME = process.env.TABLE_NAME!;
 const THUMBNAIL_AT_SEC = parseInt(process.env.THUMBNAIL_AT_SEC ?? '1', 10);
 
 // FFmpeg binary path from the Lambda Layer
 // Lambda Layer 提供的 FFmpeg binary 路徑
 const FFMPEG_PATH = '/opt/bin/ffmpeg';
 
-// Temporary file paths within Lambda ephemeral storage (/tmp, 512 MB in Phase 1)
-// Lambda 暫存儲存中的暫存檔案路徑（/tmp，第一階段 512 MB）
+// Temporary file paths within Lambda ephemeral storage (/tmp)
+// Lambda 暫存儲存中的暫存檔案路徑（/tmp）
 const TMP_INPUT = '/tmp/input.mp4';
 const TMP_THUMB = '/tmp/thumbnail.jpg';
 
-// Maximum allowed input file size: 400 MB (feature-prompt §5 Edge Case 2)
-// 最大允許輸入檔案大小：400 MB（feature-prompt §5 Edge Case 2）
+// Maximum allowed input file size: 400 MB
+// 最大允許輸入檔案大小：400 MB
 const MAX_INPUT_SIZE_BYTES = 400 * 1024 * 1024;
 
-// ── Event interface ───────────────────────────────────────────────────────────
-// Phase 1: direct invocation with s3Key.
-// Phase 2 will pass S3ObjectCreated events via SQS — schema is already aligned.
-// 第一階段：直接以 s3Key 呼叫。
-// 第二階段將透過 SQS 傳入 S3ObjectCreated event，格式已對齊。
-export interface VideoProcessorEvent {
-  // S3 object key of the source .mp4 file (e.g. "uploads/video-001.mp4")
-  // 來源 .mp4 檔案的 S3 物件鍵（例如 "uploads/video-001.mp4"）
-  s3Key: string;
-  // S3 bucket name of the source file — defaults to SOURCE_BUCKET env var
-  // 來源檔案的 S3 桶名稱，預設使用 SOURCE_BUCKET 環境變數
-  s3Bucket?: string;
+// ── S3 Event Notification types (subset) ─────────────────────────────────────
+// Inline types for the S3 event payload delivered via SQS
+// SQS 訊息 body 中的 S3 事件通知格式（精簡定義）
+interface S3EventRecord {
+  s3: {
+    bucket: { name: string };
+    object: { key: string; size?: number; eTag?: string };
+  };
 }
 
-// ── Main handler ──────────────────────────────────────────────────────────────
-export const handler = async (event: VideoProcessorEvent): Promise<object> => {
+interface S3EventNotification {
+  Records: S3EventRecord[];
+}
+
+// ── DynamoDB VideoRecord schema ───────────────────────────────────────────────
+// feature-prompt §6 DynamoDB Item Schema
+type VideoStatus = 'PROCESSING' | 'COMPLETED' | 'FAILED';
+
+interface VideoRecord {
+  videoId: string;        // PK — derived from S3 object key (strip path prefix + extension)
+  status: VideoStatus;
+  s3Key: string;          // original source key
+  thumbnailKey?: string;  // output key on success
+  errorMessage?: string;  // populated on FAILED
+  createdAt: string;      // ISO 8601
+  processedAt?: string;   // ISO 8601, on COMPLETED or FAILED
+}
+
+// ── Main SQS handler ──────────────────────────────────────────────────────────
+// batchSize = 1 (Phase 2), so Records always has exactly one item.
+// 批次大小 = 1（第二階段），因此 Records 始終恰好包含一筆記錄。
+export const handler = async (event: SQSEvent): Promise<void> => {
+  for (const record of event.Records) {
+    await processRecord(record);
+  }
+};
+
+// ── Per-record processor ──────────────────────────────────────────────────────
+async function processRecord(record: SQSRecord): Promise<void> {
   const startMs = Date.now();
 
-  // ── 1. Validate input ───────────────────────────────────────────────────────
-  // feature-prompt §4 Validation Rules: s3Key must end with .mp4
-  const { s3Key, s3Bucket } = event;
-
-  if (!s3Key || typeof s3Key !== 'string' || s3Key.trim() === '') {
-    const error = 'Missing required field: s3Key';
-    log({ level: 'ERROR', event: 'validation_failed', error });
-    throw new Error(error);
+  // ── 1. Parse SQS message body ────────────────────────────────────────────
+  // feature-prompt §4 Validation Rules: must parse as valid S3 Event Notification
+  // feature-prompt §7 Negative Test 3: malformed body → log + acknowledge (no rethrow)
+  // 負向測試 3：格式錯誤的訊息 → 記錄日誌後確認（不重新拋出，防止無限重試）
+  let s3Notification: S3EventNotification;
+  try {
+    s3Notification = JSON.parse(record.body) as S3EventNotification;
+  } catch (parseErr) {
+    log({
+      level: 'ERROR',
+      event: 'parse_failed',
+      messageId: record.messageId,
+      error: 'SQS message body is not valid JSON — acknowledging to avoid infinite retry',
+      rawBody: record.body.slice(0, 200),
+    });
+    // Intentionally return (not throw) — message will be deleted from SQS
+    // 故意 return（不拋出）— 訊息將從 SQS 中刪除
+    return;
   }
 
-  if (!s3Key.toLowerCase().endsWith('.mp4')) {
-    const error = `Invalid s3Key: must end with .mp4, got "${s3Key}"`;
-    log({ level: 'ERROR', event: 'validation_failed', error, s3Key });
-    throw new Error(error);
+  // S3 test events (sent on bucket notification setup) have no Records array
+  // S3 測試事件（桶通知設定時發送）不含 Records 陣列，直接略過
+  if (!s3Notification.Records || s3Notification.Records.length === 0) {
+    log({ level: 'INFO', event: 'skip_test_event', messageId: record.messageId });
+    return;
   }
 
-  const sourceBucket = s3Bucket ?? process.env.SOURCE_BUCKET;
-  if (!sourceBucket) {
-    const error = 'Missing source bucket: provide s3Bucket in event or set SOURCE_BUCKET env var';
-    log({ level: 'ERROR', event: 'validation_failed', error });
-    throw new Error(error);
+  const s3Record = s3Notification.Records[0];
+  const sourceBucket = s3Record.s3.bucket.name;
+  // S3 keys in event notifications are URL-encoded — decode them
+  // S3 事件通知中的物件鍵為 URL 編碼，需解碼
+  const s3Key = decodeURIComponent(s3Record.s3.object.key.replace(/\+/g, ' '));
+
+  if (!s3Key || !sourceBucket) {
+    log({
+      level: 'ERROR',
+      event: 'invalid_s3_event',
+      messageId: record.messageId,
+      error: 'Missing s3.bucket.name or s3.object.key in event record',
+    });
+    // Acknowledge — malformed data should not be retried indefinitely
+    // 確認 — 格式錯誤的資料不應無限重試
+    return;
   }
 
-  if (!OUTPUT_BUCKET) {
-    const error = 'Missing OUTPUT_BUCKET environment variable';
-    log({ level: 'ERROR', event: 'validation_failed', error });
-    throw new Error(error);
-  }
-
-  // Derive videoId from the key (e.g. "uploads/video-001.mp4" → "video-001")
-  // 從鍵名推導 videoId（例如 "uploads/video-001.mp4" → "video-001"）
+  // Derive videoId from S3 key: "uploads/video-001.mp4" → "video-001"
+  // 從 S3 鍵名推導 videoId：去除路徑前綴與副檔名
   const filename = s3Key.split('/').pop() ?? s3Key;
   const videoId = filename.replace(/\.mp4$/i, '');
 
-  log({ level: 'INFO', event: 'invocation_start', videoId, s3Key, sourceBucket });
+  log({
+    level: 'INFO',
+    event: 'record_start',
+    messageId: record.messageId,
+    videoId,
+    s3Key,
+    sourceBucket,
+  });
 
-  // ── 2. Verify FFmpeg binary is available ────────────────────────────────────
-  // feature-prompt §5 Risk 1: FFmpeg Layer path mismatch is the most common failure
-  // feature-prompt §5 Risk 1：FFmpeg Layer 路徑不符是最常見的失敗點
-  if (!existsSync(FFMPEG_PATH)) {
-    const error = `FFmpeg binary not found at ${FFMPEG_PATH}. Check Layer ARN and path.`;
-    log({ level: 'ERROR', event: 'ffmpeg_missing', error });
-    throw new Error(error);
+  // ── 2. Validate file type ────────────────────────────────────────────────
+  if (!s3Key.toLowerCase().endsWith('.mp4')) {
+    log({
+      level: 'WARN',
+      event: 'skip_non_mp4',
+      messageId: record.messageId,
+      s3Key,
+      reason: 'Only .mp4 files are supported; acknowledging non-mp4 event',
+    });
+    return;
   }
 
-  let thumbnailKey: string;
+  // ── 3. Write PROCESSING status to DynamoDB ───────────────────────────────
+  // Use ConditionExpression to prevent duplicate writes (S3 at-least-once delivery)
+  // 使用條件表達式防止重複寫入（S3 至少一次傳遞機制）
+  // feature-prompt §5 Edge Case 1: attribute_not_exists(videoId) prevents duplicates
+  const createdAt = new Date().toISOString();
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE_NAME,
+        Item: {
+          videoId,
+          status: 'PROCESSING' as VideoStatus,
+          s3Key,
+          createdAt,
+        } satisfies Partial<VideoRecord>,
+        ConditionExpression: 'attribute_not_exists(videoId)',
+      }),
+    );
+    log({ level: 'INFO', event: 'ddb_processing_written', videoId });
+  } catch (condErr: unknown) {
+    // ConditionalCheckFailedException = duplicate event; safe to skip
+    // ConditionalCheckFailedException = 重複事件，可安全略過
+    const errName = condErr instanceof Error ? condErr.name : '';
+    if (errName === 'ConditionalCheckFailedException') {
+      log({ level: 'WARN', event: 'duplicate_event_skipped', videoId, messageId: record.messageId });
+      return;
+    }
+    // Other DynamoDB errors — rethrow so SQS retries (feature-prompt §2.3 Failure Scenario 2)
+    // 其他 DynamoDB 錯誤 — 重新拋出讓 SQS 重試
+    log({
+      level: 'ERROR',
+      event: 'ddb_write_failed',
+      videoId,
+      error: condErr instanceof Error ? condErr.message : String(condErr),
+    });
+    throw condErr;
+  }
+
+  // ── 4. Verify FFmpeg binary ──────────────────────────────────────────────
+  if (!existsSync(FFMPEG_PATH)) {
+    const err = `FFmpeg binary not found at ${FFMPEG_PATH}. Check Layer ARN and path.`;
+    log({ level: 'ERROR', event: 'ffmpeg_missing', videoId, error: err });
+    await writeFailed(videoId, err);
+    throw new Error(err);
+  }
+
+  let thumbnailKey: string | undefined;
 
   try {
-    // ── 3. Download source .mp4 from S3 ──────────────────────────────────────
-    log({ level: 'INFO', event: 'download_start', s3Key, sourceBucket });
+    // ── 5. Download source .mp4 from S3 ─────────────────────────────────────
+    log({ level: 'INFO', event: 'download_start', videoId, s3Key, sourceBucket });
 
     const getCmd = new GetObjectCommand({ Bucket: sourceBucket, Key: s3Key });
     const s3Response = await s3.send(getCmd);
 
-    // Guard: reject files larger than 400 MB (feature-prompt §5 Edge Case 2)
-    // 防護：拒絕大於 400 MB 的檔案（feature-prompt §5 Edge Case 2）
     const contentLength = s3Response.ContentLength ?? 0;
     if (contentLength > MAX_INPUT_SIZE_BYTES) {
       throw new Error(
-        `Input file too large: ${contentLength} bytes exceeds limit of ${MAX_INPUT_SIZE_BYTES} bytes (400 MB)`,
+        `Input file too large: ${contentLength} bytes exceeds limit of ${MAX_INPUT_SIZE_BYTES} bytes`,
       );
     }
 
-    // Stream S3 body to /tmp/input.mp4
-    // 將 S3 Body 串流寫入 /tmp/input.mp4
     const fileStream = createWriteStream(TMP_INPUT);
     await pipeline(s3Response.Body as Readable, fileStream);
 
     log({ level: 'INFO', event: 'download_complete', videoId, sizeBytes: contentLength });
 
-    // ── 4. Extract thumbnail via FFmpeg ───────────────────────────────────────
-    // Command: ffmpeg -ss {sec} -i /tmp/input.mp4 -vframes 1 -q:v 2 /tmp/thumbnail.jpg
-    // -ss before -i for fast seek; -q:v 2 for high-quality JPEG
-    // -ss 放在 -i 前以使用快速定位；-q:v 2 輸出高品質 JPEG
+    // ── 6. Extract thumbnail via FFmpeg ──────────────────────────────────────
     log({ level: 'INFO', event: 'ffmpeg_start', videoId, thumbnailAtSec: THUMBNAIL_AT_SEC });
 
     execFileSync(FFMPEG_PATH, [
@@ -140,92 +238,110 @@ export const handler = async (event: VideoProcessorEvent): Promise<object> => {
       '-i', TMP_INPUT,
       '-vframes', '1',
       '-q:v', '2',
-      '-y',             // Overwrite output without prompting
+      '-y',
       TMP_THUMB,
     ]);
 
     log({ level: 'INFO', event: 'ffmpeg_complete', videoId });
 
-    // ── 5. Upload thumbnail.jpg to S3 public bucket ───────────────────────────
-    // Key pattern: thumbnails/{videoId}.jpg
-    // 鍵名格式：thumbnails/{videoId}.jpg
+    // ── 7. Upload thumbnail.jpg to S3 public bucket ──────────────────────────
     thumbnailKey = `thumbnails/${videoId}.jpg`;
     const thumbData = readFileSync(TMP_THUMB);
 
-    const putCmd = new PutObjectCommand({
-      Bucket: OUTPUT_BUCKET,
-      Key: thumbnailKey,
-      Body: thumbData,
-      ContentType: 'image/jpeg',
-      // Server-side encryption inherited from bucket default
-      // 桶預設已啟用靜態加密，此處無需重複指定
-    });
-    await s3.send(putCmd);
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: OUTPUT_BUCKET,
+        Key: thumbnailKey,
+        Body: thumbData,
+        ContentType: 'image/jpeg',
+      }),
+    );
+
+    log({ level: 'INFO', event: 'upload_complete', videoId, thumbnailKey });
+
+    // ── 8. Write COMPLETED status to DynamoDB ────────────────────────────────
+    await writeCompleted(videoId, thumbnailKey);
 
     const durationMs = Date.now() - startMs;
-    log({
-      level: 'INFO',
-      event: 'invocation_complete',
-      videoId,
-      thumbnailKey,
-      durationMs,
-      status: 'OK',
-    });
-
-    return { status: 'OK', videoId, thumbnailKey, durationMs };
+    log({ level: 'INFO', event: 'record_complete', videoId, thumbnailKey, durationMs, status: 'COMPLETED' });
 
   } catch (err: unknown) {
     const errorMessage = err instanceof Error ? err.message : String(err);
     const durationMs = Date.now() - startMs;
 
-    // feature-prompt §5 Edge Case 1: FFmpeg non-zero exit — log and rethrow
-    // Rethrowing allows Phase 2 SQS/DLQ retry logic to work correctly
-    // feature-prompt §5 Edge Case 1：FFmpeg 非零退出 — 記錄日誌後重新拋出
-    // 重新拋出讓第二階段 SQS/DLQ 重試邏輯能正常運作
-    log({
-      level: 'ERROR',
-      event: 'invocation_failed',
-      videoId: videoId ?? 'unknown',
-      error: errorMessage,
-      durationMs,
-      status: 'FAILED',
-    });
+    log({ level: 'ERROR', event: 'record_failed', videoId, error: errorMessage, durationMs, status: 'FAILED' });
 
+    // Write FAILED status before rethrowing — feature-prompt Rule 3
+    // 在重新拋出前寫入 FAILED 狀態 — feature-prompt Rule 3
+    try {
+      await writeFailed(videoId, errorMessage);
+    } catch (ddbErr) {
+      log({
+        level: 'WARN',
+        event: 'ddb_failed_status_write_error',
+        videoId,
+        error: ddbErr instanceof Error ? ddbErr.message : String(ddbErr),
+      });
+    }
+
+    // Rethrow so SQS retries and eventually routes to DLQ
+    // 重新拋出讓 SQS 重試，最終路由至 DLQ
     throw err;
 
   } finally {
-    // ── 6. Clean up /tmp to free ephemeral storage ────────────────────────────
-    // 清理 /tmp 以釋放暫存儲存空間
     cleanupTempFile(TMP_INPUT);
     cleanupTempFile(TMP_THUMB);
   }
-};
+}
+
+// ── DynamoDB helpers ──────────────────────────────────────────────────────────
+
+async function writeCompleted(videoId: string, thumbnailKey: string): Promise<void> {
+  await ddb.send(
+    new UpdateCommand({
+      TableName: TABLE_NAME,
+      Key: { videoId },
+      UpdateExpression: 'SET #s = :s, thumbnailKey = :tk, processedAt = :pa',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: {
+        ':s': 'COMPLETED' as VideoStatus,
+        ':tk': thumbnailKey,
+        ':pa': new Date().toISOString(),
+      },
+    }),
+  );
+  log({ level: 'INFO', event: 'ddb_completed_written', videoId, thumbnailKey });
+}
+
+async function writeFailed(videoId: string, errorMessage: string): Promise<void> {
+  await ddb.send(
+    new UpdateCommand({
+      TableName: TABLE_NAME,
+      Key: { videoId },
+      UpdateExpression: 'SET #s = :s, errorMessage = :e, processedAt = :pa',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: {
+        ':s': 'FAILED' as VideoStatus,
+        ':e': errorMessage,
+        ':pa': new Date().toISOString(),
+      },
+    }),
+  );
+  log({ level: 'INFO', event: 'ddb_failed_written', videoId, errorMessage });
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/**
- * Structured JSON logger — every invocation must produce a structured log
- * per feature-prompt §3.2 and cloud-cdk.md §3 observability.
- * 結構化 JSON 日誌記錄器 — 每次呼叫須產生結構化日誌。
- */
 function log(fields: Record<string, unknown>): void {
-  console.log(
-    JSON.stringify({ timestamp: new Date().toISOString(), ...fields }),
-  );
+  console.log(JSON.stringify({ timestamp: new Date().toISOString(), ...fields }));
 }
 
-/**
- * Safely remove a temp file if it exists.
- * 安全刪除暫存檔案（若存在）。
- */
 function cleanupTempFile(filePath: string): void {
   try {
     if (existsSync(filePath)) {
       unlinkSync(filePath);
     }
   } catch {
-    // Non-fatal: log at debug level but do not fail the function
-    // 非致命錯誤：不影響函式結果
     log({ level: 'WARN', event: 'cleanup_failed', filePath });
   }
 }

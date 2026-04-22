@@ -12,6 +12,7 @@
     "cdk": "cdk"
   },
   "devDependencies": {
+    "@types/aws-lambda": "^8.10.136",
     "@types/jest": "^29.5.12",
     "@types/node": "^20.11.19",
     "aws-cdk": "^2.176.0",
@@ -22,7 +23,9 @@
     "typescript": "~5.4.5"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.550.0",
     "@aws-sdk/client-s3": "^3.550.0",
+    "@aws-sdk/lib-dynamodb": "^3.550.0",
     "aws-cdk-lib": "^2.176.0",
     "constructs": "^10.3.0",
     "source-map-support": "^0.5.21"

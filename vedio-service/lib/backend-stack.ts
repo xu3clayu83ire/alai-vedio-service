@@ -1,7 +1,9 @@
-// BackendStack — Phase 1 MVP
-// 第一階段後端層：FFmpeg Lambda Layer + VideoProcessor Lambda
+// BackendStack — Phase 2: SQS Event Source + DynamoDB Integration
+// 第二階段後端層：SQS 事件來源 + DynamoDB 整合
+// Phase 1 resources retained: FFmpeg Lambda Layer + VideoProcessor Lambda
+// 保留第一階段資源：FFmpeg Lambda Layer + VideoProcessor Lambda
 // Referenced policy: core-policies/cloud-cdk.md §3.1, §3.2 (L2 constructs, IAM least-privilege)
-// Referenced feature: feature-library/vedio-service-step1/feature-prompt.md §4, §6
+// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md §4, §6
 
 import * as cdk from 'aws-cdk-lib';
 import {
@@ -9,7 +11,10 @@ import {
   aws_iam as iam,
   aws_logs as logs,
   aws_s3 as s3,
+  aws_sqs as sqs,
+  aws_dynamodb as dynamodb,
 } from 'aws-cdk-lib';
+import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Construct } from 'constructs';
 import * as path from 'path';
@@ -19,6 +24,10 @@ export interface BackendStackProps extends cdk.StackProps {
   // 從 StorageStack 注入，避免跨 Stack 字串匯出的脆弱性
   sourceBucket: s3.IBucket;
   publicBucket: s3.IBucket;
+  // Phase 2: injected from DataStack — SQS trigger + DynamoDB state persistence
+  // 第二階段：從 DataStack 注入 — SQS 觸發器 + DynamoDB 狀態持久化
+  videoQueue: sqs.IQueue;
+  videosTable: dynamodb.ITable;
   tags?: Record<string, string>;
 }
 
@@ -30,7 +39,7 @@ export class BackendStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
 
-    const { sourceBucket, publicBucket } = props;
+    const { sourceBucket, publicBucket, videoQueue, videosTable } = props;
 
     // ── FFmpeg Lambda Layer ───────────────────────────────────────────────────
     // Provides the static FFmpeg binary at /opt/bin/ffmpeg inside Lambda.
@@ -108,6 +117,36 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Phase 2: DynamoDB permissions — scoped to videos table ARN only
+    // 第二階段：DynamoDB 權限 — 限定於 videos table ARN，cloud-cdk.md §3.2 最小權限
+    // feature-prompt §4 Permission Rules: dynamodb:PutItem + dynamodb:UpdateItem
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DynamoDBVideoState',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+        resources: [videosTable.tableArn],
+      }),
+    );
+
+    // Phase 2: SQS permissions — scoped to videoQueue ARN only
+    // 第二階段：SQS 權限 — 限定於 videoQueue ARN，cloud-cdk.md §3.2 最小權限
+    // feature-prompt §4 Permission Rules: sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes
+    // Note: Lambda SqsEventSource also requires these; explicit grant here for clarity
+    // 注意：Lambda SqsEventSource 也需要這些權限；此處明確授予以提高可讀性
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'SqsReceiveAndDelete',
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'sqs:ReceiveMessage',
+          'sqs:DeleteMessage',
+          'sqs:GetQueueAttributes',
+        ],
+        resources: [videoQueue.queueArn],
+      }),
+    );
+
     // ── CloudWatch Log Group ──────────────────────────────────────────────────
     // Explicit log group with 30-day retention per cloud-cdk.md §3 observability
     // 明確設定 30 天保留的日誌群組，依 cloud-cdk.md §3 可觀測性要求
@@ -152,32 +191,48 @@ export class BackendStack extends cdk.Stack {
       environment: {
         OUTPUT_BUCKET: publicBucket.bucketName,
         THUMBNAIL_AT_SEC: '1',
-        // Phase 2 will inject: QUEUE_URL, TABLE_NAME
+        // Phase 2: SQS queue URL and DynamoDB table name
+        // 第二階段：SQS Queue URL 與 DynamoDB Table 名稱
+        QUEUE_URL: videoQueue.queueUrl,
+        TABLE_NAME: videosTable.tableName,
       },
 
       // Explicit log group association
       logGroup,
 
-      description: 'VideoProcessor — extracts thumbnail via FFmpeg; Phase 1 MVP',
+      description: 'VideoProcessor — extracts thumbnail via FFmpeg; Phase 2 SQS+DynamoDB',
     });
+
+    // ── SQS Event Source Mapping ──────────────────────────────────────────────
+    // Phase 2: SQS triggers VideoProcessor Lambda; batchSize = 1 per feature-prompt Rule 4
+    // 第二階段：SQS 觸發 VideoProcessor Lambda；批次大小 = 1，依 feature-prompt Rule 4
+    // batchSize = 1 simplifies error handling in Phase 2 (no partial batch failures)
+    // 批次大小 1 簡化第二階段錯誤處理（無部分批次失敗問題）
+    this.videoProcessorFn.addEventSource(
+      new SqsEventSource(videoQueue, {
+        batchSize: 1,
+        // reportBatchItemFailures deferred to Phase 3+ when batchSize > 1
+        // reportBatchItemFailures 延至第三階段以上 batchSize > 1 時再啟用
+      }),
+    );
 
     // ── CloudFormation Outputs ─────────────────────────────────────────────────
     new cdk.CfnOutput(this, 'VideoProcessorFunctionName', {
       value: this.videoProcessorFn.functionName,
       description: 'VideoProcessor Lambda function name for test-invoke script',
-      exportName: 'VedioServiceStep1-VideoProcessorFunctionName',
+      exportName: 'VedioServiceStep2-VideoProcessorFunctionName',
     });
 
     new cdk.CfnOutput(this, 'VideoProcessorFunctionArn', {
       value: this.videoProcessorFn.functionArn,
       description: 'VideoProcessor Lambda function ARN',
-      exportName: 'VedioServiceStep1-VideoProcessorFunctionArn',
+      exportName: 'VedioServiceStep2-VideoProcessorFunctionArn',
     });
 
     new cdk.CfnOutput(this, 'FfmpegLayerVersionArn', {
       value: ffmpegLayer.layerVersionArn,
       description: 'FFmpeg Lambda Layer ARN — verify /opt/bin/ffmpeg path after deploy',
-      exportName: 'VedioServiceStep1-FfmpegLayerVersionArn',
+      exportName: 'VedioServiceStep2-FfmpegLayerVersionArn',
     });
   }
 }

@@ -12,20 +12,28 @@
 import * as cdk from 'aws-cdk-lib';
 import { Template, Match } from 'aws-cdk-lib/assertions';
 import { StorageStack } from '../lib/storage-stack';
+import { DataStack } from '../lib/data-stack';
 import { BackendStack } from '../lib/backend-stack';
 
 // ── Test Fixtures ─────────────────────────────────────────────────────────────
 
 /**
- * Build StorageStack + BackendStack templates for assertions.
- * 建立 StorageStack 和 BackendStack 範本以供斷言使用。
+ * Build StorageStack + DataStack + BackendStack templates for assertions.
+ * Phase 2 BackendStack requires videoQueue and videosTable from DataStack.
+ * 建立所有 Stack 範本以供斷言使用（Phase 2 BackendStack 需要 DataStack 的資源）。
  */
 function buildStacks() {
   const app = new cdk.App();
   const storageStack = new StorageStack(app, 'VedioService-StorageStack');
+  const dataStack = new DataStack(app, 'VedioService-DataStack');
+  // Wire S3 event notification here to avoid cross-stack circular dependency
+  // 在此連結 S3 事件通知以避免跨 Stack 循環依賴
+  storageStack.wireEventNotification(dataStack.videoQueue);
   const backendStack = new BackendStack(app, 'VedioService-BackendStack', {
     sourceBucket: storageStack.sourceBucket,
     publicBucket: storageStack.publicBucket,
+    videoQueue: dataStack.videoQueue,
+    videosTable: dataStack.videosTable,
   });
   return {
     storageTemplate: Template.fromStack(storageStack),
@@ -228,7 +236,7 @@ describe('BackendStack', () => {
 
   test('T18 — CloudWatch log group has 30-day retention', () => {
     template.hasResourceProperties('AWS::Logs::LogGroup', {
-      LogGroupName: '/aws/lambda/VideoProcessor',
+      LogGroupName: '/aws/lambda/VedioService-BackendStack-VideoProcessor',
       RetentionInDays: 30,
     });
   });
@@ -244,10 +252,10 @@ describe('BackendStack', () => {
 
   test('T20 — stack has CloudFormation outputs for function name and ARN', () => {
     template.hasOutput('VideoProcessorFunctionName', {
-      Export: { Name: 'VedioServiceStep1-VideoProcessorFunctionName' },
+      Export: { Name: 'VedioServiceStep2-VideoProcessorFunctionName' },
     });
     template.hasOutput('VideoProcessorFunctionArn', {
-      Export: { Name: 'VedioServiceStep1-VideoProcessorFunctionArn' },
+      Export: { Name: 'VedioServiceStep2-VideoProcessorFunctionArn' },
     });
   });
 });

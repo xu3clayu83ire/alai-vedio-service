@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// Phase 1 MVP CDK App Entry Point
-// 第一階段 MVP CDK 應用程式進入點
+// Phase 2 CDK App Entry Point — SQS + DynamoDB Async Decoupling
+// 第二階段 CDK 應用程式進入點 — SQS + DynamoDB 非同步解耦
 // Referenced policy: core-policies/cloud-cdk.md
-// Referenced feature: feature-library/vedio-service-step1/feature-prompt.md
+// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md
 
 import 'source-map-support/register';
 import * as cdk from 'aws-cdk-lib';
 import { StorageStack } from '../lib/storage-stack';
+import { DataStack } from '../lib/data-stack';
 import { BackendStack } from '../lib/backend-stack';
 
 const app = new cdk.App();
@@ -22,33 +23,58 @@ const env: cdk.Environment = {
 // 依 cloud-cdk.md §4.1 標準化標籤
 const tags: Record<string, string> = {
   Project: 'vedio-service',
-  Phase: 'step1',
+  Phase: 'step2',
   Owner: 'backend-team',
   Environment: app.node.tryGetContext('env') ?? 'dev',
 };
 
-// StorageStack: S3 Source Bucket + S3 Public Bucket
-// StorageStack：S3 來源桶 + S3 公開桶
+// StorageStack: S3 Source Bucket + S3 Public Bucket (Phase 1, unchanged)
+// StorageStack：S3 來源桶 + S3 公開桶（第一階段，未異動）
 const storageStack = new StorageStack(app, 'VedioService-StorageStack', {
   env,
   description: 'Phase 1 — S3 source bucket (lifecycle 1d) and public output bucket',
   tags,
 });
 
-// BackendStack: VideoProcessor Lambda + FFmpeg Lambda Layer
-// BackendStack：VideoProcessor Lambda + FFmpeg Lambda Layer
-// Depends on StorageStack for bucket references
-// 依賴 StorageStack 的 Bucket 參照
+// DataStack: SQS Queue + DLQ + DynamoDB videos table
+// DataStack：SQS Queue + DLQ + DynamoDB videos table
+const dataStack = new DataStack(app, 'VedioService-DataStack', {
+  env,
+  description: 'Phase 2 — SQS video queue + DLQ + DynamoDB videos table',
+  tags,
+});
+
+// Wire S3 event notification: sourceBucket ObjectCreated → SQS videoQueue
+// Must be called after both StorageStack and DataStack are instantiated.
+// Placed in StorageStack to keep the BucketNotification resource there
+// and avoid a CDK cross-stack circular dependency.
+// 必須在 StorageStack 與 DataStack 建立後呼叫。
+storageStack.wireEventNotification(dataStack.videoQueue);
+
+// BackendStack: VideoProcessor Lambda + FFmpeg Layer + SQS event source + DynamoDB IAM
+// BackendStack：VideoProcessor Lambda + FFmpeg Layer + SQS 事件來源 + DynamoDB IAM
+// Depends on StorageStack (buckets) and DataStack (queue + table)
+// 依賴 StorageStack（Bucket）與 DataStack（Queue + Table）
 const backendStack = new BackendStack(app, 'VedioService-BackendStack', {
   env,
-  description: 'Phase 1 — VideoProcessor Lambda with FFmpeg Layer',
+  description: 'Phase 2 — VideoProcessor Lambda with SQS trigger and DynamoDB state persistence',
   tags,
   sourceBucket: storageStack.sourceBucket,
   publicBucket: storageStack.publicBucket,
+  videoQueue: dataStack.videoQueue,
+  videosTable: dataStack.videosTable,
 });
 
-// Declare explicit dependency so StorageStack deploys first
-// 宣告明確相依性，確保 StorageStack 先部署
-backendStack.addDependency(storageStack);
+// Deployment order:
+//   StorageStack has no dependencies.
+//   DataStack has no dependencies (DataStack does NOT reference StorageStack resources;
+//     the wiring direction is StorageStack→DataStack via wireEventNotification).
+//   BackendStack depends on DataStack (queue + table) and StorageStack (buckets).
+// 部署順序說明：
+//   StorageStack 無依賴。
+//   DataStack 無依賴（DataStack 不引用 StorageStack 資源；
+//     事件通知連結方向為 StorageStack→DataStack，不可反向 addDependency）。
+//   BackendStack 依賴 DataStack 與 StorageStack。
+backendStack.addDependency(dataStack);
 
 app.synth();
