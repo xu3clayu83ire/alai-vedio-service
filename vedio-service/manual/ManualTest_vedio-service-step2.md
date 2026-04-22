@@ -1,6 +1,6 @@
 # Manual Integration Test Guide — vedio-service-step2
 
-> **環境**: AWS Console / AWS CLI (ap-northeast-1)  
+> **環境**: AWS Console / AWS CLI (ap-northeast-1)
 > **前置條件**: `cdk deploy --all` 已成功完成、AWS CLI 已設定正確帳號/區域
 
 ---
