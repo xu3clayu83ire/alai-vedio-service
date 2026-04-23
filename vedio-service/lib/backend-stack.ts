@@ -1,9 +1,9 @@
-// BackendStack — Phase 2: SQS Event Source + DynamoDB Integration
-// 第二階段後端層：SQS 事件來源 + DynamoDB 整合
-// Phase 1 resources retained: FFmpeg Lambda Layer + VideoProcessor Lambda
-// 保留第一階段資源：FFmpeg Lambda Layer + VideoProcessor Lambda
+// BackendStack — Phase 3: API Gateway + GetUploadUrl Lambda (extended from Phase 2)
+// 第三階段後端層：API Gateway + GetUploadUrl Lambda（從第二階段擴充）
+// Phase 1/2 resources retained: FFmpeg Lambda Layer + VideoProcessor Lambda + SQS + DynamoDB
+// 保留第一/二階段資源：FFmpeg Lambda Layer + VideoProcessor Lambda + SQS + DynamoDB
 // Referenced policy: core-policies/cloud-cdk.md §3.1, §3.2 (L2 constructs, IAM least-privilege)
-// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md §4, §6
+// Referenced feature: feature-library/vedio-service-step3/feature-prompt.md §4, §5
 
 import * as cdk from 'aws-cdk-lib';
 import {
@@ -13,6 +13,7 @@ import {
   aws_s3 as s3,
   aws_sqs as sqs,
   aws_dynamodb as dynamodb,
+  aws_apigateway as apigateway,
 } from 'aws-cdk-lib';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
@@ -35,6 +36,12 @@ export class BackendStack extends cdk.Stack {
   // Expose Lambda for CDK assertions and future cross-stack references (Phase 2–4)
   // 對外暴露 Lambda，供 CDK 斷言及後續跨 Stack 參照（第二至四階段）
   public readonly videoProcessorFn: NodejsFunction;
+  // Phase 3: GetUploadUrl Lambda — returns pre-signed S3 POST URL to the browser
+  // 第三階段：GetUploadUrl Lambda — 回傳預簽名 S3 POST URL 給瀏覽器
+  public readonly getUploadUrlFn: NodejsFunction;
+  // Phase 3: REST API — GET /upload-url endpoint
+  // 第三階段：REST API — GET /upload-url 端點
+  public readonly restApi: apigateway.RestApi;
 
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
@@ -233,6 +240,88 @@ export class BackendStack extends cdk.Stack {
       value: ffmpegLayer.layerVersionArn,
       description: 'FFmpeg Lambda Layer ARN — verify /opt/bin/ffmpeg path after deploy',
       exportName: 'VedioServiceStep2-FfmpegLayerVersionArn',
+    });
+
+    // ── Phase 3: GetUploadUrl Lambda ─────────────────────────────────────────
+    // Returns a pre-signed S3 POST URL so the browser can upload directly to S3.
+    // 回傳預簽名 S3 POST URL，讓瀏覽器直接上傳至 S3。
+    // Generates: { uploadUrl, fields, videoId } — feature-prompt §4, §5
+    const getUploadUrlLogGroup = new logs.LogGroup(this, 'GetUploadUrlLogGroup', {
+      logGroupName: `/aws/lambda/${this.stackName}-GetUploadUrl`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
+    this.getUploadUrlFn = new NodejsFunction(this, 'GetUploadUrlFn', {
+      runtime: lambda.Runtime.NODEJS_18_X,
+      architecture: lambda.Architecture.X86_64,
+      entry: path.join(__dirname, '../lambda/get-upload-url/index.ts'),
+      handler: 'handler',
+      // 256 MB: lightweight presign operation — feature-prompt §4 Rule 1
+      // 256 MB：輕量預簽名操作
+      memorySize: 256,
+      // 10s: network round-trip to STS for SigV4 is well under this
+      // 10 秒：SigV4 STS 往返遠低於此上限
+      timeout: cdk.Duration.seconds(10),
+      environment: {
+        SOURCE_BUCKET: sourceBucket.bucketName,
+        PRESIGN_EXPIRY_SECONDS: '900',
+      },
+      logGroup: getUploadUrlLogGroup,
+      description: 'GetUploadUrl — generates pre-signed S3 POST URL for direct browser upload; Phase 3',
+    });
+
+    // s3:PutObject scoped to uploads/ prefix only — OWASP: least privilege
+    // s3:PutObject 限定於 uploads/ 前綴，最小授權原則
+    this.getUploadUrlFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'PresignUploadsPutObject',
+        effect: iam.Effect.ALLOW,
+        actions: ['s3:PutObject'],
+        resources: [`${sourceBucket.bucketArn}/uploads/*`],
+      }),
+    );
+
+    // ── Phase 3: API Gateway REST API ────────────────────────────────────────
+    // Exposes GET /upload-url to the Vue frontend.
+    // 向 Vue 前端暴露 GET /upload-url 端點。
+    // CORS: ALL_ORIGINS for Phase 3 dev — feature-prompt §3 Decision 1
+    // CORS：Phase 3 開發環境使用 ALL_ORIGINS — feature-prompt §3 決策 1
+    this.restApi = new apigateway.RestApi(this, 'VedioServiceApi', {
+      restApiName: 'VedioServiceApi',
+      description: 'Vedio Service API — Phase 3: GET /upload-url pre-signed POST',
+      // Enable CORS for all origins (dev); tighten to CloudFront domain in production
+      // 開發環境開放所有來源 CORS；生產環境請限制為 CloudFront 網域
+      defaultCorsPreflightOptions: {
+        allowOrigins: apigateway.Cors.ALL_ORIGINS,
+        allowMethods: apigateway.Cors.ALL_METHODS,
+        allowHeaders: ['Content-Type'],
+      },
+    });
+
+    // /upload-url resource — GET method
+    // /upload-url 資源 — GET 方法
+    const uploadUrlResource = this.restApi.root.addResource('upload-url');
+    uploadUrlResource.addMethod(
+      'GET',
+      new apigateway.LambdaIntegration(this.getUploadUrlFn, {
+        // Proxy integration: Lambda controls status code + headers
+        // Proxy 整合：Lambda 直接控制狀態碼與標頭
+        proxy: true,
+      }),
+    );
+
+    // ── Phase 3 CloudFormation Outputs ────────────────────────────────────────
+    new cdk.CfnOutput(this, 'ApiGatewayUrl', {
+      value: this.restApi.url,
+      description: 'API Gateway URL — set as VITE_API_URL in frontend/.env',
+      exportName: 'VedioServiceStep3-ApiGatewayUrl',
+    });
+
+    new cdk.CfnOutput(this, 'GetUploadUrlFunctionName', {
+      value: this.getUploadUrlFn.functionName,
+      description: 'GetUploadUrl Lambda function name',
+      exportName: 'VedioServiceStep3-GetUploadUrlFunctionName',
     });
   }
 }

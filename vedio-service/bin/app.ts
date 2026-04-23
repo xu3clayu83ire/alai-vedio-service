@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// Phase 2 CDK App Entry Point — SQS + DynamoDB Async Decoupling
-// 第二階段 CDK 應用程式進入點 — SQS + DynamoDB 非同步解耦
+// Phase 3 CDK App Entry Point — API Gateway + CloudFront + Vue Frontend
+// 第三階段 CDK 應用程式進入點 — API Gateway + CloudFront + Vue 前端
 // Referenced policy: core-policies/cloud-cdk.md
-// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md
+// Referenced feature: feature-library/vedio-service-step3/feature-prompt.md
 
 import 'source-map-support/register';
 import * as cdk from 'aws-cdk-lib';
 import { StorageStack } from '../lib/storage-stack';
 import { DataStack } from '../lib/data-stack';
 import { BackendStack } from '../lib/backend-stack';
+import { FrontendStack } from '../lib/frontend-stack';
 
 const app = new cdk.App();
 
@@ -23,7 +24,7 @@ const env: cdk.Environment = {
 // 依 cloud-cdk.md §4.1 標準化標籤
 const tags: Record<string, string> = {
   Project: 'vedio-service',
-  Phase: 'step2',
+  Phase: 'step3',
   Owner: 'backend-team',
   Environment: app.node.tryGetContext('env') ?? 'dev',
 };
@@ -52,12 +53,14 @@ const dataStack = new DataStack(app, 'VedioService-DataStack', {
 storageStack.wireEventNotification(dataStack.videoQueue);
 
 // BackendStack: VideoProcessor Lambda + FFmpeg Layer + SQS event source + DynamoDB IAM
+// Phase 3 additions: GetUploadUrl Lambda + API Gateway REST API
 // BackendStack：VideoProcessor Lambda + FFmpeg Layer + SQS 事件來源 + DynamoDB IAM
+// 第三階段新增：GetUploadUrl Lambda + API Gateway REST API
 // Depends on StorageStack (buckets) and DataStack (queue + table)
 // 依賴 StorageStack（Bucket）與 DataStack（Queue + Table）
 const backendStack = new BackendStack(app, 'VedioService-BackendStack', {
   env,
-  description: 'Phase 2 — VideoProcessor Lambda with SQS trigger and DynamoDB state persistence',
+  description: 'Phase 3 — VideoProcessor Lambda + GetUploadUrl Lambda + API Gateway',
   tags,
   sourceBucket: storageStack.sourceBucket,
   publicBucket: storageStack.publicBucket,
@@ -70,11 +73,23 @@ const backendStack = new BackendStack(app, 'VedioService-BackendStack', {
 //   DataStack has no dependencies (DataStack does NOT reference StorageStack resources;
 //     the wiring direction is StorageStack→DataStack via wireEventNotification).
 //   BackendStack depends on DataStack (queue + table) and StorageStack (buckets).
+//   FrontendStack has no cross-stack resource references — deployed independently.
 // 部署順序說明：
 //   StorageStack 無依賴。
 //   DataStack 無依賴（DataStack 不引用 StorageStack 資源；
 //     事件通知連結方向為 StorageStack→DataStack，不可反向 addDependency）。
 //   BackendStack 依賴 DataStack 與 StorageStack。
+//   FrontendStack 無跨 Stack 資源引用，獨立部署。
 backendStack.addDependency(dataStack);
+
+// FrontendStack: S3 frontend bucket + CloudFront OAC distribution + BucketDeployment
+// Phase 3: hosts Vue SPA built output; no cross-stack resource dependency
+// FrontendStack：S3 前端桶 + CloudFront OAC + BucketDeployment
+// 第三階段：託管 Vue SPA 建置輸出；無跨 Stack 資源依賴
+new FrontendStack(app, 'VedioService-FrontendStack', {
+  env,
+  description: 'Phase 3 — CloudFront + S3 frontend hosting for Vue SPA',
+  tags,
+});
 
 app.synth();

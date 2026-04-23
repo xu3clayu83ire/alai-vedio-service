@@ -1,0 +1,20 @@
+{
+  "name": "alai-vedio-service-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "bootstrap": "^5.3.0",
+    "vue": "^3.4.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.0.0",
+    "typescript": "~5.4.5",
+    "vite": "^5.0.0",
+    "vue-tsc": "^2.0.0"
+  }
+}

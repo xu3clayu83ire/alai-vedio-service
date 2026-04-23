@@ -68,6 +68,29 @@ export class StorageStack extends cdk.Stack {
       // 開發環境允許 CloudFormation 在刪除 Stack 時清空 Bucket
       // Override to RETAIN in production via CDK context
       autoDeleteObjects: false,
+
+      // Phase 3: CORS for direct-to-S3 browser upload via pre-signed POST URL
+      // 第三階段：支援瀏覽器透過預簽名 POST URL 直傳 S3 的 CORS 設定
+      // feature-prompt Rule 3: Production MUST lock down allowedOrigins to CloudFront domain.
+      // feature-prompt Rule 3：生產環境必須將 allowedOrigins 限制為 CloudFront 網域，不得使用萬用字元 `*`。
+      cors: [
+        {
+          // Phase 3 dev: allow all origins; tighten to CloudFront domain in production
+          // 第三階段開發環境：允許所有來源；生產環境請限制為 CloudFront 網域
+          allowedOrigins: ['*'],
+          allowedMethods: [
+            s3.HttpMethods.POST,
+            s3.HttpMethods.PUT,
+            s3.HttpMethods.GET,
+            s3.HttpMethods.HEAD,
+          ],
+          allowedHeaders: ['*'],
+          // ETag required for multipart upload completion
+          // ETag 是分段上傳完成所必需
+          exposedHeaders: ['ETag'],
+          maxAge: 3000,
+        },
+      ],
     });
 
     // ── S3 Public Bucket ──────────────────────────────────────────────────────
