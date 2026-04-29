@@ -80,7 +80,7 @@
 | Entity / 實體    | Purpose / 用途                          | Sensitive Data / 敏感資料 | Notes / 備註                             |
 | :--------------- | :-------------------------------------- | :------------------------ | :--------------------------------------- |
 | S3 Source Bucket | Stores original uploaded video files    | No                        | Lifecycle: expire objects after 1 day    |
-| S3 Public Bucket | Stores processed thumbnails             | No                        | Public read or CloudFront in later phase |
+| S3 Public Bucket | Stores processed thumbnails and transcoded outputs | No | Lifecycle: expire objects after 1 day; access via IAM / CloudFront only |
 | Lambda function  | Runs FFmpeg logic in managed compute    | No                        | Memory: 2048 MB; Timeout: 3 min          |
 | FFmpeg Layer     | Provides the FFmpeg static binary       | No                        | Mounted at `/opt/bin/ffmpeg`             |
 
@@ -94,6 +94,8 @@
   Layer 中的 FFmpeg binary 必須針對 **Amazon Linux 2** 架構（`x86_64` 或 `arm64`）編譯，需與 Lambda 架構一致。
 - **Rule 3**: Source bucket must have a **lifecycle rule** to expire objects after 1 day to control storage costs.
   Source Bucket 必須設定**生命週期規則**，1 天後自動刪除物件以控制儲存費用。
+- **Rule 4**: Public bucket (transcoded outputs + thumbnails) must also have a **lifecycle rule** to expire objects after 1 day to avoid accumulating processed video storage costs.
+  Public Bucket（轉檔輸出 + 縮圖）同樣**必須**設定 1 天生命週期規則，避免已處理影片持續累積儲存費用。
 - **Validation Rules**: Lambda handler must validate that the incoming event contains a non-empty `s3Key` ending with `.mp4` before invoking FFmpeg.
 - **Permission Rules**: The Lambda execution role must follow the **least-privilege** principle — only `s3:GetObject` on the source bucket prefix and `s3:PutObject` on the output bucket prefix.
 
@@ -116,7 +118,7 @@
 ```
 StorageStack
   └── sourceBucket (S3, versioning disabled, lifecycle 1-day expiry, encryption: S3_MANAGED)
-  └── publicBucket (S3, public read blocked; access via IAM only in Phase 1)
+  └── publicBucket (S3, public read blocked; access via IAM only in Phase 1; lifecycle 1-day expiry)
 
 BackendStack
   └── ffmpegLayer (LayerVersion, compatible runtime: nodejs18.x / python3.11)

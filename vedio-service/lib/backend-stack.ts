@@ -1,4 +1,4 @@
-// BackendStack — Phase 4: WebSocket API + Multi-resolution (extended from Phase 3)
+﻿// BackendStack — Phase 4: WebSocket API + Multi-resolution (extended from Phase 3)
 // 第四階段後端層：WebSocket API + 多解析度轉檔（從第三階段擴充）
 // Phase 1/2/3 resources retained; Phase 4 adds WebSocket API + Connect/Disconnect Lambdas
 // Referenced policy: core-policies/cloud-cdk.md §3.1, §3.2 (L2 constructs, IAM least-privilege)
@@ -70,7 +70,7 @@ export class BackendStack extends cdk.Stack {
 
       // Compatible with Node.js 18.x (x86_64 Amazon Linux 2)
       // 相容 Node.js 18.x (x86_64 Amazon Linux 2)
-      compatibleRuntimes: [lambda.Runtime.NODEJS_18_X],
+      compatibleRuntimes: [lambda.Runtime.NODEJS_22_X],
       compatibleArchitectures: [lambda.Architecture.X86_64],
 
       description: 'FFmpeg static binary for Amazon Linux 2 x86_64 — mounted at /opt/bin/ffmpeg',
@@ -143,6 +143,24 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Phase 4: s3:GetObject for generating pre-signed GET URLs for video playback
+    // Pre-signed URLs are signed with the Lambda role's credentials — S3 validates
+    // that the signing role has s3:GetObject on the resource; without this the URL
+    // returns 403 AccessDenied even though the object exists.
+    // 第四階段：Lambda role 需要 GetObject 才能簽出有效的 pre-signed GET URL
+    // pre-signed URL 使用 Lambda role 憑證簽章，S3 驗證 role 是否有 GetObject 權限
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadOutputVideosForPresign',
+        effect: iam.Effect.ALLOW,
+        actions: ['s3:GetObject'],
+        resources: [
+          `${publicBucket.bucketArn}/outputs/*`,
+          `${publicBucket.bucketArn}/thumbnails/*`,
+        ],
+      }),
+    );
+
     // Phase 2: DynamoDB permissions — scoped to videos table ARN only
     // 第二階段：DynamoDB 權限 — 限定於 videos table ARN，cloud-cdk.md §3.2 最小權限
     // feature-prompt §4 Permission Rules: dynamodb:PutItem + dynamodb:UpdateItem
@@ -188,7 +206,7 @@ export class BackendStack extends cdk.Stack {
     // NodejsFunction uses esbuild to bundle TypeScript → JS automatically.
     // NodejsFunction 使用 esbuild 自動將 TypeScript 打包為 JS。
     this.videoProcessorFn = new NodejsFunction(this, 'VideoProcessorFn', {
-      runtime: lambda.Runtime.NODEJS_18_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.X86_64,
 
       // entry: absolute path to the TypeScript handler file
@@ -282,7 +300,7 @@ export class BackendStack extends cdk.Stack {
     });
 
     this.getUploadUrlFn = new NodejsFunction(this, 'GetUploadUrlFn', {
-      runtime: lambda.Runtime.NODEJS_18_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.X86_64,
       entry: path.join(__dirname, '../lambda/get-upload-url/index.ts'),
       handler: 'handler',
@@ -363,7 +381,7 @@ export class BackendStack extends cdk.Stack {
     });
 
     const connectFn = new NodejsFunction(this, 'ConnectFn', {
-      runtime: lambda.Runtime.NODEJS_18_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.X86_64,
       entry: path.join(__dirname, '../lambda/connect/index.ts'),
       handler: 'handler',
@@ -397,7 +415,7 @@ export class BackendStack extends cdk.Stack {
     });
 
     const disconnectFn = new NodejsFunction(this, 'DisconnectFn', {
-      runtime: lambda.Runtime.NODEJS_18_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.X86_64,
       entry: path.join(__dirname, '../lambda/disconnect/index.ts'),
       handler: 'handler',

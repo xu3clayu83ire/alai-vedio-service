@@ -24,12 +24,13 @@
   - `API Gateway WebSocket` with `$connect`, `$disconnect`, and `$default` routes.
   - `ConnectLambda` / `DisconnectLambda` — store and remove `connectionId` in DynamoDB `connections` table (or `videos` table extension).
   - `VideoProcessor Lambda` extended to call `ApiGatewayManagementApi.postToConnection` after processing is complete.
-  - FFmpeg command extended to produce **720p** and **480p** outputs simultaneously.
+  - FFmpeg command extended to produce **720p** and **480p** outputs simultaneously using `scale=-2:720` / `scale=-2:480` (fixed height, auto width — preserves portrait aspect ratio).
   - Vue frontend updated to open a WebSocket connection after upload and display the real-time "COMPLETED" notification.
+  - Vue frontend video player: portrait phone layout (`width: 240px; aspect-ratio: 9/16`) with resolution selector tabs (720p / 480p); player renders below the two-step status indicator after processing completes.
+  - Pre-signed GET URL expiry info displayed below the player: "播放連結 1 小時後失效，請重新上傳以取得新連結".
 - **Out of Scope / 非本次範圍**:
   - Authentication/authorization on the WebSocket connection (can be added via Lambda authorizer in a future phase).
   - Adaptive bitrate streaming (HLS/DASH) — out of scope; plain MP4 outputs are sufficient.
-  - Video player UI in the frontend — out of scope.
 - **Dependencies / 相依條件**:
   - Phases 1–3 must be fully operational.
   - DynamoDB `videos` table must be extended with a `connectionId` attribute.
@@ -80,7 +81,8 @@
 | `video-720p.mp4`           | S3 Object       | 720p transcoded MP4                                     | Written to public bucket: `outputs/{videoId}/720p.mp4` |
 | `video-480p.mp4`           | S3 Object       | 480p transcoded MP4                                     | Written to public bucket: `outputs/{videoId}/480p.mp4` |
 | `thumbnail.jpg`            | S3 Object       | As per Phase 1                                          | Written to public bucket                           |
-| WebSocket push message     | JSON            | `{ status: "COMPLETED", thumbnailKey, outputs: [...] }` | Sent via `PostToConnection`                        |
+| WebSocket push message     | JSON            | `{ status: "COMPLETED", thumbnailKey, outputs: [...], url720p, url480p, thumbnailUrl }` | Sent via `PostToConnection`; includes pre-signed GET URLs for playback |
+| `url720p` / `url480p` / `thumbnailUrl` | Pre-signed URL | S3 GetObject URL for browser playback | **TTL: 1 hour** — frontend must inform users; re-upload to obtain new URLs. S3 bucket stays BLOCK_ALL (never public). |
 | DynamoDB `videos` record   | DDB Item        | Updated with `status: COMPLETED`, output keys          | Extended from Phase 2                              |
 
 ### 3.3 Core Data Entities (核心資料實体)
@@ -113,7 +115,9 @@
 - **Edge Case 2**: The same `videoId` connects twice (browser refreshed mid-upload) — the second `$connect` overwrites the `connectionId` in DynamoDB; the first connection becomes stale and is ignored at `PostToConnection` time.
 - **Risk 1 / 風險 1**: **WebSocket API billing surprise** — API Gateway WebSocket charges per connection-minute. If clients leave the connection open indefinitely, costs accumulate. Implement an idle timeout: disconnect clients after 10 minutes of inactivity using API GW's built-in idle timeout setting.
   **WebSocket API 計費意外** — API Gateway WebSocket 依連線分鐘數計費。若客戶端長期保持連線，成本將累積。應設定 API GW 的閒置逾時（10 分鐘）自動斷開閒置連線。
-- **Risk 2 / 風險 2**: **FFmpeg multi-output complexity** — using `ffmpeg -i input.mp4 -vf scale=1280:720 720p.mp4 -vf scale=854:480 480p.mp4` may fail on some FFmpeg builds. Use filter graph syntax (`-filter_complex`) for robustness.
+- **Risk 2 / 風險 2**: **FFmpeg multi-output — two common traps**:
+  1. `scale=1280:720` forces 16:9 and **distorts portrait videos** into landscape. Always use `scale=-2:720` (auto width) to preserve the original aspect ratio.
+  2. `-filter_complex` and `-vf` **cannot coexist** on the same stream. When splitting with `split`, all scale filters must be defined inside the `-filter_complex` string. Adding `-vf scale=...` after `-map` causes a "Filter graph was defined for video output stream ... but codec copy was requested" error and Lambda exits non-zero.
 
 ---
 
@@ -148,14 +152,35 @@ BackendStack (extended)
 
 ### FFmpeg Multi-Output Command
 
+> **IMPORTANT — Use two separate FFmpeg calls, NOT one combined command.**
+>
+> A single command with `-filter_complex '[0:v]split=2[v1][v2]'` consumes `[0:v]` entirely.
+> After `-map '[v1]'` and `-map '[v2]'` are used, the thumbnail output has no unmapped video stream
+> (no `-map` directive) → FFmpeg exits non-zero → Lambda writes `FAILED`, no S3 uploads.
+
+**Call 1 — Multi-resolution video:**
 ```bash
 /opt/bin/ffmpeg -i /tmp/input.mp4 \
-  -filter_complex "[0:v]split=2[v1][v2]" \
-  -map "[v1]" -vf scale=1280:720 -c:v libx264 -crf 23 /tmp/720p.mp4 \
-  -map "[v2]" -vf scale=854:480  -c:v libx264 -crf 23 /tmp/480p.mp4 \
-  -ss 1 -vframes 1 /tmp/thumbnail.jpg
+  -filter_complex "[0:v]split=2[v1][v2];[v1]scale=-2:720[out1];[v2]scale=-2:480[out2]" \
+  -map "[out1]" -c:v libx264 -crf 23 -an -y /tmp/720p.mp4 \
+  -map "[out2]" -c:v libx264 -crf 23 -an -y /tmp/480p.mp4
+```
+
+> **CRITICAL — `scale=-2:720` vs `scale=1280:720`**:
+> `scale=1280:720` forces a 16:9 output and **stretches portrait (9:16) videos into landscape**.
+> `scale=-2:720` fixes the height at 720 and calculates width automatically (rounded to even number), preserving the original aspect ratio for both portrait and landscape inputs.
+> Same logic applies to 480p: use `scale=-2:480`.
+>
+> **CRITICAL — `-filter_complex` vs `-vf`**:
+> `-vf` and `-filter_complex` cannot coexist on the same stream. When using `-filter_complex` with `split`, all scaling must be inside the filter graph (as `[v1]scale=-2:720[out1]` etc.). Do NOT add `-vf` after `-map`.
+
+**Call 2 — Thumbnail (use `-ss` as INPUT option for fast keyframe seek):**
+```bash
+/opt/bin/ffmpeg -ss 1 -i /tmp/input.mp4 \
+  -vframes 1 -q:v 2 -y /tmp/thumbnail.jpg
 ```
 > Note: Adjust `-crf` value to balance quality vs. file size. 23 is a reasonable default.
+> `-ss` placed BEFORE `-i` uses fast keyframe seek; placed after is frame-accurate but slow.
 
 ### Vue WebSocket Client Logic
 
@@ -232,6 +257,9 @@ function openProcessingWs(videoId: string): void {
   - [ ] `cdk synth` succeeds with no warnings.
   - [ ] WebSocket notification received on mobile browser within 5s of Lambda completion.
   - [ ] Both `720p.mp4` and `480p.mp4` exist in the public S3 bucket after processing.
+  - [ ] Portrait video (9:16) retains its original aspect ratio after processing — NOT stretched to 16:9 landscape.
+  - [ ] Frontend video player displays in portrait phone layout (`aspect-ratio: 9/16`); resolution selector tabs (720p / 480p) switch playback source correctly.
+  - [ ] Pre-signed URL expiry note visible below the player.
   - [ ] `$disconnect`: `connectionId` removed from DynamoDB `connections` table.
   - [ ] `GoneException` handled silently — no SQS message retry triggered.
   - [ ] Lambda ephemeral storage set to 2048 MB; no `/tmp` overflow for ≤ 200 MB inputs.

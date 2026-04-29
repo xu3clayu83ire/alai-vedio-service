@@ -216,6 +216,31 @@ REPORT RequestId: ...  Duration: ...  Init Duration: ...
 
 ---
 
+## Step 12 — 驗證 IAM 最小權限 / Verify IAM Least Privilege
+
+> 本步驟防止因缺少 S3 權限導致 pre-signed URL 產生 403 AccessDenied（Phase 4 已發生過的 bug）。
+
+1. 開啟 [AWS Console → IAM → Roles](https://console.aws.amazon.com/iam/home#/roles)
+2. 搜尋 `VideoProcessorRole`（或 `VideoProcessorFnRole`）
+3. 點進去 → **Permissions** tab → 展開 inline policy
+4. 確認以下權限**存在且 resource scope 正確**：
+
+| Action | Resource Scope | 說明 |
+|--------|----------------|------|
+| `s3:GetObject` | `{source-bucket}/uploads/*` | 下載來源影片 |
+| `s3:ListBucket` | `{source-bucket}` (含 prefix 條件) | 區分 NoSuchKey / AccessDenied |
+| `s3:PutObject` | `{public-bucket}/thumbnails/*` | 上傳縮圖 |
+| `s3:PutObject` | `{public-bucket}/outputs/*` | 上傳轉檔輸出 |
+| `s3:GetObject` | `{public-bucket}/outputs/*` + `thumbnails/*` | **簽發 pre-signed GET URL 必需** |
+| `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:Query` | videos table ARN | 讀寫影片狀態 |
+| `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes` | videoQueue ARN | SQS 事件觸發 |
+| `execute-api:ManageConnections` | WebSocket API ARN | 推播 WebSocket 通知 |
+
+5. 確認**沒有** `s3:*` 萬用字元 ✅
+6. 確認 output bucket 的 `s3:GetObject` **存在**（這是 pre-signed GET URL 能正常運作的前提，缺少此項會導致播放 403）✅
+
+---
+
 ## Checklist / 驗收清單
 
 | # | 測試項目 | 結果 |
@@ -232,3 +257,5 @@ REPORT RequestId: ...  Duration: ...  Init Duration: ...
 | T10 | GoneException 情境：Lambda 正常完成，無 SQS 重試 | ☐ |
 | T11 | Lambda /tmp 使用量 < 2048 MB | ☐ |
 | T12 | CloudWatch Logs 含結構化 WebSocket 推播記錄 | ☐ |
+| T13 | IAM Role 含 `s3:GetObject` on output bucket（pre-signed URL 必需） | ☐ |
+| T14 | IAM Role 無 `s3:*` 萬用字元 | ☐ |

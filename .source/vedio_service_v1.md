@@ -57,7 +57,10 @@ graph LR
     * 實作 `$connect` 與 `$disconnect` 儲存 `connectionId` 到 DynamoDB。
     * Video Lambda 處理完後，查找 ID 並調用 `PostToConnection` 接口。
     * 擴充 FFmpeg 指令，同時產出 720p 與 480p。
-* **驗證點：** 手機開啟網頁，上傳完畢後是否能「秒跳」通知？
+* **驗證點：**
+    * 手機開啟網頁，上傳完畢後是否能「秒跳」通知？
+    * 通知收到後，前端是否顯示影片播放器，並可切換 720p / 480p 解析度播放？
+    * S3 public bucket 是否保持私有（BLOCK_ALL），影片透過 pre-signed GET URL 播放？
 
 ---
 

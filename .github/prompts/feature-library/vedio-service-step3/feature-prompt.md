@@ -49,7 +49,7 @@
 
 ### 2.2 Alternative Scenarios (替代情境)
 
-- **Alternative Scenario 1**: User uploads a file larger than 5 GB — API must return a multipart upload URL (multipart upload is mandatory for files > 5 GB on S3). For Phase 3, set file size limit to 500 MB and validate client-side.
+- **Alternative Scenario 1**: User uploads a file larger than 30 MB — the frontend must reject it immediately with an error message before calling the API. The backend S3 `content-length-range` condition also enforces 30 MB as a hard server-side limit.
 - **Alternative Scenario 2**: User cancels the upload mid-way — Vue aborts the XHR; the partially uploaded multipart parts expire automatically (S3 lifecycle rule for incomplete multipart uploads).
 
 ### 2.3 Failure Scenarios (失敗情境)
@@ -66,7 +66,7 @@
 | Field / 欄位    | Required / 是否必填 | Format / 格式   | Validation / 驗證規則                              | Notes / 備註                              |
 | :-------------- | :------------------ | :-------------- | :------------------------------------------------- | :---------------------------------------- |
 | `filename`      | Yes (query param)   | String          | Must end with `.mp4`; max 255 chars                | Used to construct the S3 key              |
-| File (browser)  | Yes                 | Binary (mp4)    | Client-side: max 500 MB; type must be `video/mp4`  | Not sent through API; sent directly to S3 |
+| File (browser)  | Yes                 | Binary (mp4)    | Client-side: max **30 MB** (JS validation); server-side: S3 `content-length-range` also enforces 30 MB hard limit; type must be `video/mp4` | Not sent through API; sent directly to S3 |
 
 ### 3.2 Outputs (輸出)
 
@@ -97,6 +97,10 @@
   S3 Source Bucket 的 CORS 設定在生產環境中必須限制為 CloudFront 網域，不得使用萬用字元 `*`。
 - **Rule 4**: API Gateway must have CORS enabled and return the `Access-Control-Allow-Origin` header matching the CloudFront domain.
 - **Rule 5**: S3 source bucket must have a lifecycle rule for **aborting incomplete multipart uploads** after 1 day to prevent orphan storage costs.
+- **Rule 6**: File size limit is **30 MB**, enforced at **two layers**:
+  1. **Frontend (first layer)**: `onFileChange` rejects files exceeding 30 MB with an immediate error — user never sees a failed upload.
+  2. **Backend (second layer)**: `GetUploadUrl Lambda` sets `content-length-range: [1, 31457280]` in the S3 pre-signed POST conditions — even if the frontend check is bypassed, S3 returns `400 EntityTooLarge`.
+  兩層防護：前端 JS 立即拒絕，後端 S3 `content-length-range` 條件作為最終防線。
 - **Validation Rules**: `GetUploadUrl Lambda` must reject filenames containing path traversal characters (`../`, `./`) and only accept alphanumeric characters, hyphens, underscores, and `.mp4` extension.
 - **Permission Rules**: `GetUploadUrl Lambda` role: `s3:PutObject` on `sourceBucket/uploads/*` only.
 
@@ -120,6 +124,7 @@
 StorageStack (extended)
   └── sourceBucket — ADD: CORS config (Phase 3 requirement)
   └── sourceBucket — ADD: AbortIncompleteMultipartUpload lifecycle rule (1 day)
+  └── publicBucket — ADD: lifecycle rule (expiration: 1 day; abortIncompleteMultipartUploadAfter: 1 day)
 
 FrontendStack (NEW)
   └── frontendBucket (S3, block public access)

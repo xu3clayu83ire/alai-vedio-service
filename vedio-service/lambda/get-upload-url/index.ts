@@ -33,9 +33,11 @@ const PRESIGN_EXPIRY_SECONDS = parseInt(
   process.env.PRESIGN_EXPIRY_SECONDS ?? '900',
   10,
 );
-// 500 MB client-side and S3-condition limit — feature-prompt §2.1 Alternative Scenario 1
-// 500 MB 用戶端與 S3 條件限制 — feature-prompt §2.1 替代情境 1
-const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
+// 30 MB S3 condition limit — must match frontend MAX_FILE_SIZE in VideoUploader.vue
+// 30 MB S3 條件限制 — 必須與前端 VideoUploader.vue 的 MAX_FILE_SIZE 保持一致
+// This is the authoritative server-side enforcement; frontend check is UX-only.
+// 此為權威的伺服器端限制；前端 check 僅提供 UX 快速反饋。
+const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024;
 
 // ── Validation ─────────────────────────────────────────────────────────────────
 // feature-prompt §4 Validation Rules:

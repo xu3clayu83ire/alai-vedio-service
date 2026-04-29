@@ -111,6 +111,17 @@ export class StorageStack extends cdk.Stack {
       // 強制僅 HTTPS 存取
       enforceSSL: true,
 
+      // Lifecycle: expire processed outputs after 1 day to control storage costs
+      // 生命週期：1 天後自動刪除處理後的輸出，控制儲存費用
+      lifecycleRules: [
+        {
+          id: 'expire-output-videos-after-1d',
+          enabled: true,
+          expiration: cdk.Duration.days(1),
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
+        },
+      ],
+
       // RETAIN to protect processed outputs — cloud-cdk.md §3.3
       // 保留以保護已處理的輸出 — cloud-cdk.md §3.3
       removalPolicy: cdk.RemovalPolicy.RETAIN,

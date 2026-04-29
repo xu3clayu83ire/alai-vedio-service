@@ -21,6 +21,7 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import {
@@ -32,7 +33,10 @@ import { createWriteStream, readFileSync, createReadStream, unlinkSync, existsSy
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 
-const s3 = new S3Client({});
+const s3 = new S3Client({
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED',
+});
 const ddbClient = new DynamoDBClient({});
 // DocumentClient marshals JS objects to/from DynamoDB AttributeValues automatically
 // DocumentClient 自動轉換 JS 物件與 DynamoDB AttributeValues
@@ -246,18 +250,41 @@ async function processRecord(record: SQSRecord): Promise<void> {
 
     log({ level: 'INFO', event: 'download_complete', videoId, sizeBytes: contentLength });
 
-    // ── 6. Run FFmpeg: multi-resolution + thumbnail in single invocation ─────
-    // feature-prompt §4 Rule 3: single FFmpeg call with -filter_complex for 720p+480p
-    // feature-prompt §6 Architecture: -filter_complex "[0:v]split=2[v1][v2]"
-    // 單次 FFmpeg 呼叫，使用 filter_complex 同時產出 720p、480p 與縮圖
+    // ── 6. Run FFmpeg: multi-resolution + thumbnail ──────────────────────────
+    // feature-prompt §4 Rule 3: produce 720p, 480p, and thumbnail
+    //
+    // WHY TWO CALLS:
+    // A single -filter_complex '[0:v]split=2[v1][v2]' consumes [0:v] entirely.
+    // After mapping [v1] and [v2], there is no unmapped video stream left for the
+    // thumbnail output (which has no -map directive) → FFmpeg exits non-zero.
+    // Solution: separate call for thumbnail so each command has a clean stream graph.
+    //
+    // 為何分兩次呼叫：
+    // 單一 filter_complex split=2 會消耗 [0:v]。[v1] 和 [v2] 映射後，
+    // 縮圖輸出沒有可用的 video stream（無 -map 指令）→ FFmpeg 非零退出。
+    // 拆成兩次呼叫確保每個命令都有獨立的 stream graph。
+
     log({ level: 'INFO', event: 'ffmpeg_start', videoId, thumbnailAtSec: THUMBNAIL_AT_SEC });
 
+    // Call 1: multi-resolution video (single decode pass via filter_complex split)
+    // scale=-2:720 / scale=-2:480: fix HEIGHT, auto-calculate WIDTH preserving aspect ratio.
+    // -2 rounds width to nearest even number (required by libx264).
+    // This correctly handles both portrait (9:16) and landscape (16:9) input.
+    // scale=-2:720 / scale=-2:480：固定高度，寬度自動比例縮放，保留原始方向（直式/橫式）。
     execFileSync(FFMPEG_PATH, [
       '-i', TMP_INPUT,
-      '-filter_complex', '[0:v]split=2[v1][v2]',
-      '-map', '[v1]', '-vf', 'scale=1280:720', '-c:v', 'libx264', '-crf', '23', '-y', TMP_720P,
-      '-map', '[v2]', '-vf', 'scale=854:480', '-c:v', 'libx264', '-crf', '23', '-y', TMP_480P,
-      '-ss', String(THUMBNAIL_AT_SEC), '-vframes', '1', '-q:v', '2', '-y', TMP_THUMB,
+      '-filter_complex', '[0:v]split=2[v1][v2];[v1]scale=-2:720[out1];[v2]scale=-2:480[out2]',
+      '-map', '[out1]', '-c:v', 'libx264', '-crf', '23', '-an', '-y', TMP_720P,
+      '-map', '[out2]', '-c:v', 'libx264', '-crf', '23', '-an', '-y', TMP_480P,
+    ]);
+
+    log({ level: 'INFO', event: 'ffmpeg_video_complete', videoId });
+
+    // Call 2: thumbnail — use -ss as INPUT option for fast keyframe seek
+    // 呼叫 2：縮圖 — 使用 -ss 作為輸入選項以快速關鍵幀定位
+    execFileSync(FFMPEG_PATH, [
+      '-ss', String(THUMBNAIL_AT_SEC), '-i', TMP_INPUT,
+      '-vframes', '1', '-q:v', '2', '-y', TMP_THUMB,
     ]);
 
     log({ level: 'INFO', event: 'ffmpeg_complete', videoId });
@@ -307,10 +334,21 @@ async function processRecord(record: SQSRecord): Promise<void> {
     if (WS_ENDPOINT && CONNECTIONS_TABLE) {
       const connectionId = await findConnectionId(videoId);
       if (connectionId) {
+        // Generate pre-signed GET URLs (1 hour TTL) so the browser can play without
+        // making the S3 bucket public. Block Public Access remains BLOCK_ALL.
+        // 產生 pre-signed GET URL（1 小時有效期）讓瀏覽器直接播放，S3 桶保持私有。
+        const [url720p, url480p, thumbnailUrl] = await Promise.all([
+          getSignedUrl(s3, new GetObjectCommand({ Bucket: OUTPUT_BUCKET, Key: output720pKey }), { expiresIn: 3600 }),
+          getSignedUrl(s3, new GetObjectCommand({ Bucket: OUTPUT_BUCKET, Key: output480pKey }), { expiresIn: 3600 }),
+          getSignedUrl(s3, new GetObjectCommand({ Bucket: OUTPUT_BUCKET, Key: thumbnailKey! }), { expiresIn: 3600 }),
+        ]);
         await pushWebSocketNotification(connectionId, {
           status: 'COMPLETED',
           thumbnailKey,
+          thumbnailUrl,
           outputs: [output720pKey, output480pKey],
+          url720p,
+          url480p,
         });
       } else {
         log({ level: 'INFO', event: 'ws_no_connection', videoId, reason: 'No active WebSocket connection found' });
