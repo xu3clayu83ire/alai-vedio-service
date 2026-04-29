@@ -2,4 +2,11 @@
 .github/**
 !.github/prompts/
 !.github/prompts/feature-library/
-!.github/prompts/feature-library/**
+!.github/prompts/feature-library/vedio-service-step1/
+!.github/prompts/feature-library/vedio-service-step1/**
+!.github/prompts/feature-library/vedio-service-step2/
+!.github/prompts/feature-library/vedio-service-step2/**
+!.github/prompts/feature-library/vedio-service-step3/
+!.github/prompts/feature-library/vedio-service-step3/**
+!.github/prompts/feature-library/vedio-service-step4/
+!.github/prompts/feature-library/vedio-service-step4/**
