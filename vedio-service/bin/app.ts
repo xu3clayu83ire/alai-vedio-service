@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Phase 3 CDK App Entry Point — API Gateway + CloudFront + Vue Frontend
-// 第三階段 CDK 應用程式進入點 — API Gateway + CloudFront + Vue 前端
+// Phase 4 CDK App Entry Point — WebSocket + Multi-resolution (extended from Phase 3)
+// 第四階段 CDK 應用程式進入點 — WebSocket + 多解析度（從第三階段擴充）
 // Referenced policy: core-policies/cloud-cdk.md
-// Referenced feature: feature-library/vedio-service-step3/feature-prompt.md
+// Referenced feature: feature-library/vedio-service-step4/feature-prompt.md
 
 import 'source-map-support/register';
 import * as cdk from 'aws-cdk-lib';
@@ -24,7 +24,7 @@ const env: cdk.Environment = {
 // 依 cloud-cdk.md §4.1 標準化標籤
 const tags: Record<string, string> = {
   Project: 'vedio-service',
-  Phase: 'step3',
+  Phase: 'step4',
   Owner: 'backend-team',
   Environment: app.node.tryGetContext('env') ?? 'dev',
 };
@@ -37,11 +37,11 @@ const storageStack = new StorageStack(app, 'VedioService-StorageStack', {
   tags,
 });
 
-// DataStack: SQS Queue + DLQ + DynamoDB videos table
-// DataStack：SQS Queue + DLQ + DynamoDB videos table
+// DataStack: SQS Queue + DLQ + DynamoDB videos table + Phase 4 connections table
+// DataStack：SQS Queue + DLQ + DynamoDB videos table + 第四階段 connections table
 const dataStack = new DataStack(app, 'VedioService-DataStack', {
   env,
-  description: 'Phase 2 — SQS video queue + DLQ + DynamoDB videos table',
+  description: 'Phase 2/4 — SQS video queue + DLQ + DynamoDB videos table + connections table',
   tags,
 });
 
@@ -54,18 +54,21 @@ storageStack.wireEventNotification(dataStack.videoQueue);
 
 // BackendStack: VideoProcessor Lambda + FFmpeg Layer + SQS event source + DynamoDB IAM
 // Phase 3 additions: GetUploadUrl Lambda + API Gateway REST API
+// Phase 4 additions: WebSocket API + ConnectLambda + DisconnectLambda + multi-resolution VideoProcessor
 // BackendStack：VideoProcessor Lambda + FFmpeg Layer + SQS 事件來源 + DynamoDB IAM
 // 第三階段新增：GetUploadUrl Lambda + API Gateway REST API
-// Depends on StorageStack (buckets) and DataStack (queue + table)
-// 依賴 StorageStack（Bucket）與 DataStack（Queue + Table）
+// 第四階段新增：WebSocket API + ConnectLambda + DisconnectLambda + 多解析度 VideoProcessor
+// Depends on StorageStack (buckets) and DataStack (queue + table + connectionsTable)
+// 依賴 StorageStack（Bucket）與 DataStack（Queue + Table + connectionsTable）
 const backendStack = new BackendStack(app, 'VedioService-BackendStack', {
   env,
-  description: 'Phase 3 — VideoProcessor Lambda + GetUploadUrl Lambda + API Gateway',
+  description: 'Phase 4 — VideoProcessor Lambda + WebSocket API + multi-resolution transcoding',
   tags,
   sourceBucket: storageStack.sourceBucket,
   publicBucket: storageStack.publicBucket,
   videoQueue: dataStack.videoQueue,
   videosTable: dataStack.videosTable,
+  connectionsTable: dataStack.connectionsTable,
 });
 
 // Deployment order:

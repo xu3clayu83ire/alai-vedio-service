@@ -35,6 +35,7 @@ function buildStacks() {
         publicBucket: storageStack.publicBucket,
         videoQueue: dataStack.videoQueue,
         videosTable: dataStack.videosTable,
+        connectionsTable: dataStack.connectionsTable,
     });
     return {
         storageTemplate: Template.fromStack(storageStack),
@@ -114,8 +115,9 @@ describe('DataStack — DynamoDB', () => {
         template = buildStacks().dataTemplate;
     });
 
-    test('T07 — creates exactly 1 DynamoDB table', () => {
-        template.resourceCountIs('AWS::DynamoDB::Table', 1);
+    test('T07 — creates at least 1 DynamoDB table (videos)', () => {
+        // DataStack now includes videos table (step2) + connections table (step4)
+        template.resourceCountIs('AWS::DynamoDB::Table', 2);
     });
 
     test('T08 — DynamoDB table has videoId as string partition key', () => {

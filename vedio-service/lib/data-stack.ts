@@ -1,5 +1,5 @@
-// DataStack — Phase 2: Async Decoupling & State Persistence
-// 第二階段資料層：非同步解耦與資料持久化
+// DataStack — Phase 2: Async Decoupling & State Persistence (Phase 4 extended)
+// 第二/四階段資料層：非同步解耦、資料持久化 + WebSocket connections table
 //
 // Resources created:
 //   - SQS Dead Letter Queue (DLQ): captures messages after 3 failed retries
@@ -40,6 +40,10 @@ export class DataStack extends cdk.Stack {
     // Expose DynamoDB table for BackendStack IAM grants and environment injection
     // 對外暴露 DynamoDB Table，供 BackendStack IAM 授權及環境變數注入
     public readonly videosTable: dynamodb.Table;
+
+    // Phase 4: connections table for WebSocket push routing
+    // 第四階段：WebSocket 推送路由的 connections table
+    public readonly connectionsTable: dynamodb.Table;
 
     constructor(scope: Construct, id: string, props?: DataStackProps) {
         super(scope, id, props);
@@ -136,8 +140,31 @@ export class DataStack extends cdk.Stack {
             timeToLiveAttribute: 'ttl',
         });
 
-        // ── CloudWatch Alarm: DLQ Depth > 0 ──────────────────────────────────────
-        // feature-prompt §6 Operational Notes: fire alarm when DLQ has messages.
+        // ── Phase 4: DynamoDB Table: connections ──────────────────────────────────
+        // Maps connectionId ↔ videoId for WebSocket push routing.
+        // 映射 connectionId ↔ videoId，供 WebSocket 推送路由使用。
+        // PK: connectionId (String) — set by API Gateway on $connect
+        // GSI: VideoIdIndex on videoId — allows VideoProcessor to query by videoId
+        // TTL: ttl (epoch seconds) — auto-purge stale connections after 24h
+        // feature-prompt §4 Rule 4, §3.3
+        this.connectionsTable = new dynamodb.Table(this, 'ConnectionsTable', {
+            partitionKey: { name: 'connectionId', type: dynamodb.AttributeType.STRING },
+            billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+            timeToLiveAttribute: 'ttl',
+            // Connection data is ephemeral — DESTROY is safe here
+            // 連線資料具短暫性，DESTROY 安全
+            removalPolicy: cdk.RemovalPolicy.DESTROY,
+        });
+
+        // GSI: VideoIdIndex — allows VideoProcessor to query connectionId by videoId
+        // GSI：VideoIdIndex — 允許 VideoProcessor 透過 videoId 查詢 connectionId
+        this.connectionsTable.addGlobalSecondaryIndex({
+            indexName: 'VideoIdIndex',
+            partitionKey: { name: 'videoId', type: dynamodb.AttributeType.STRING },
+            projectionType: dynamodb.ProjectionType.ALL,
+        });
+
+        // ── CloudWatch Alarm: DLQ Depth > 0 ──────────────────────────────────────        // feature-prompt §6 Operational Notes: fire alarm when DLQ has messages.
         // feature-prompt §6 維運備註：當 DLQ 有訊息時觸發告警。
         const dlqAlarmTopic = new sns.Topic(this, 'DlqAlarmTopic', {
             displayName: 'VideoProcessor DLQ Alert',
@@ -189,6 +216,14 @@ export class DataStack extends cdk.Stack {
             value: this.videosTable.tableArn,
             description: 'DynamoDB videos table ARN',
             exportName: 'VedioServiceStep2-VideosTableArn',
+        });
+
+        // Phase 4: connections table outputs
+        // 第四階段：connections table 輸出
+        new cdk.CfnOutput(this, 'ConnectionsTableName', {
+            value: this.connectionsTable.tableName,
+            description: 'DynamoDB connections table name — Phase 4 WebSocket push routing',
+            exportName: 'VedioServiceStep4-ConnectionsTableName',
         });
     }
 }

@@ -1,9 +1,8 @@
-// BackendStack — Phase 3: API Gateway + GetUploadUrl Lambda (extended from Phase 2)
-// 第三階段後端層：API Gateway + GetUploadUrl Lambda（從第二階段擴充）
-// Phase 1/2 resources retained: FFmpeg Lambda Layer + VideoProcessor Lambda + SQS + DynamoDB
-// 保留第一/二階段資源：FFmpeg Lambda Layer + VideoProcessor Lambda + SQS + DynamoDB
+// BackendStack — Phase 4: WebSocket API + Multi-resolution (extended from Phase 3)
+// 第四階段後端層：WebSocket API + 多解析度轉檔（從第三階段擴充）
+// Phase 1/2/3 resources retained; Phase 4 adds WebSocket API + Connect/Disconnect Lambdas
 // Referenced policy: core-policies/cloud-cdk.md §3.1, §3.2 (L2 constructs, IAM least-privilege)
-// Referenced feature: feature-library/vedio-service-step3/feature-prompt.md §4, §5
+// Referenced feature: feature-library/vedio-service-step4/feature-prompt.md §4, §5, §6
 
 import * as cdk from 'aws-cdk-lib';
 import {
@@ -15,6 +14,8 @@ import {
   aws_dynamodb as dynamodb,
   aws_apigateway as apigateway,
 } from 'aws-cdk-lib';
+import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
+import { WebSocketLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Construct } from 'constructs';
@@ -29,6 +30,9 @@ export interface BackendStackProps extends cdk.StackProps {
   // 第二階段：從 DataStack 注入 — SQS 觸發器 + DynamoDB 狀態持久化
   videoQueue: sqs.IQueue;
   videosTable: dynamodb.ITable;
+  // Phase 4: connections table for WebSocket push routing
+  // 第四階段：WebSocket 推送路由的 connections table
+  connectionsTable: dynamodb.ITable;
   tags?: Record<string, string>;
 }
 
@@ -42,11 +46,15 @@ export class BackendStack extends cdk.Stack {
   // Phase 3: REST API — GET /upload-url endpoint
   // 第三階段：REST API — GET /upload-url 端點
   public readonly restApi: apigateway.RestApi;
+  // Phase 4: WebSocket API for real-time notifications
+  // 第四階段：即時通知用 WebSocket API
+  public readonly webSocketApi: apigwv2.WebSocketApi;
+  public readonly webSocketStage: apigwv2.WebSocketStage;
 
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
 
-    const { sourceBucket, publicBucket, videoQueue, videosTable } = props;
+    const { sourceBucket, publicBucket, videoQueue, videosTable, connectionsTable } = props;
 
     // ── FFmpeg Lambda Layer ───────────────────────────────────────────────────
     // Provides the static FFmpeg binary at /opt/bin/ffmpeg inside Lambda.
@@ -124,6 +132,17 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Phase 4: s3:PutObject for multi-resolution video outputs
+    // 第四階段：多解析度影片輸出的 s3:PutObject 權限
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WriteOutputVideos',
+        effect: iam.Effect.ALLOW,
+        actions: ['s3:PutObject'],
+        resources: [`${publicBucket.bucketArn}/outputs/*`],
+      }),
+    );
+
     // Phase 2: DynamoDB permissions — scoped to videos table ARN only
     // 第二階段：DynamoDB 權限 — 限定於 videos table ARN，cloud-cdk.md §3.2 最小權限
     // feature-prompt §4 Permission Rules: dynamodb:PutItem + dynamodb:UpdateItem
@@ -182,6 +201,12 @@ export class BackendStack extends cdk.Stack {
       // 2048 MB：CPU 與記憶體成正比；FFmpeg 屬 CPU 密集型
       memorySize: 2048,
 
+      // Phase 4: ephemeral storage 2048 MB for dual-resolution outputs
+      // 720p + 480p + input can consume 600–800 MB for a 200 MB source file
+      // 第四階段：雙解析度輸出需要 2048 MB 暫存空間
+      // feature-prompt §5 Edge Case 1
+      ephemeralStorageSize: cdk.Size.mebibytes(2048),
+
       // 3-minute timeout: handles videos up to ~400 MB safely
       // 3 分鐘逾時：可安全處理最大約 400 MB 的影片
       timeout: cdk.Duration.minutes(3),
@@ -202,6 +227,10 @@ export class BackendStack extends cdk.Stack {
         // 第二階段：SQS Queue URL 與 DynamoDB Table 名稱
         QUEUE_URL: videoQueue.queueUrl,
         TABLE_NAME: videosTable.tableName,
+        // Phase 4: connections table for WebSocket push routing
+        // WS_ENDPOINT injected via addEnvironment after WebSocket API creation
+        // 第四階段：WebSocket 推送路由的 connections table
+        CONNECTIONS_TABLE: connectionsTable.tableName,
       },
 
       // Explicit log group association
@@ -322,6 +351,151 @@ export class BackendStack extends cdk.Stack {
       value: this.getUploadUrlFn.functionName,
       description: 'GetUploadUrl Lambda function name',
       exportName: 'VedioServiceStep3-GetUploadUrlFunctionName',
+    });
+
+    // ── Phase 4: WebSocket Connect Lambda ────────────────────────────────────
+    // Stores connectionId ↔ videoId in DynamoDB connections table on $connect.
+    // $connect 時將 connectionId ↔ videoId 寫入 DynamoDB connections table。
+    const connectLogGroup = new logs.LogGroup(this, 'ConnectLogGroup', {
+      logGroupName: `/aws/lambda/${this.stackName}-Connect`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
+    const connectFn = new NodejsFunction(this, 'ConnectFn', {
+      runtime: lambda.Runtime.NODEJS_18_X,
+      architecture: lambda.Architecture.X86_64,
+      entry: path.join(__dirname, '../lambda/connect/index.ts'),
+      handler: 'handler',
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(10),
+      environment: {
+        CONNECTIONS_TABLE: connectionsTable.tableName,
+      },
+      logGroup: connectLogGroup,
+      description: 'ConnectLambda — stores connectionId in DynamoDB on WebSocket $connect; Phase 4',
+    });
+
+    // dynamodb:PutItem scoped to connections table
+    // 限定於 connections table 的 dynamodb:PutItem
+    connectFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'WsConnectPutItem',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem'],
+        resources: [connectionsTable.tableArn],
+      }),
+    );
+
+    // ── Phase 4: WebSocket Disconnect Lambda ─────────────────────────────────
+    // Removes connectionId from DynamoDB connections table on $disconnect.
+    // $disconnect 時從 DynamoDB connections table 刪除 connectionId。
+    const disconnectLogGroup = new logs.LogGroup(this, 'DisconnectLogGroup', {
+      logGroupName: `/aws/lambda/${this.stackName}-Disconnect`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
+    const disconnectFn = new NodejsFunction(this, 'DisconnectFn', {
+      runtime: lambda.Runtime.NODEJS_18_X,
+      architecture: lambda.Architecture.X86_64,
+      entry: path.join(__dirname, '../lambda/disconnect/index.ts'),
+      handler: 'handler',
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(10),
+      environment: {
+        CONNECTIONS_TABLE: connectionsTable.tableName,
+      },
+      logGroup: disconnectLogGroup,
+      description: 'DisconnectLambda — removes connectionId from DynamoDB on WebSocket $disconnect; Phase 4',
+    });
+
+    // dynamodb:DeleteItem scoped to connections table
+    // 限定於 connections table 的 dynamodb:DeleteItem
+    disconnectFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'WsDisconnectDeleteItem',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:DeleteItem'],
+        resources: [connectionsTable.tableArn],
+      }),
+    );
+
+    // ── Phase 4: API Gateway WebSocket API ───────────────────────────────────
+    // Manages persistent WebSocket connections; routes $connect/$disconnect to Lambdas.
+    // 管理持久性 WebSocket 連線；路由 $connect/$disconnect 至 Lambda。
+    // Idle connection timeout: 10 minutes (AWS default for WebSocket APIs)
+    // 閒置連線逾時：10 分鐘（AWS WebSocket API 預設值）
+    this.webSocketApi = new apigwv2.WebSocketApi(this, 'VideoServiceWsApi', {
+      apiName: 'VedioServiceWsApi',
+      description: 'WebSocket API for real-time video processing notifications — Phase 4',
+      // $connect: validate videoId and store connectionId
+      // $connect：驗證 videoId 並儲存 connectionId
+      connectRouteOptions: {
+        integration: new WebSocketLambdaIntegration('ConnectIntegration', connectFn),
+      },
+      // $disconnect: remove connectionId from connections table
+      // $disconnect：從 connections table 刪除 connectionId
+      disconnectRouteOptions: {
+        integration: new WebSocketLambdaIntegration('DisconnectIntegration', disconnectFn),
+      },
+    });
+
+    this.webSocketStage = new apigwv2.WebSocketStage(this, 'VideoServiceWsStage', {
+      webSocketApi: this.webSocketApi,
+      stageName: 'prod',
+      autoDeploy: true,
+    });
+
+    // Inject WS_ENDPOINT into VideoProcessor Lambda after WebSocket stage creation
+    // feature-prompt §4 Rule 2: must be env var, never hardcoded
+    // 在 WebSocket stage 建立後將 WS_ENDPOINT 注入 VideoProcessor Lambda
+    this.videoProcessorFn.addEnvironment('WS_ENDPOINT', this.webSocketStage.callbackUrl);
+
+    // Phase 4: VideoProcessor IAM — dynamodb:Query on connectionsTable (VideoIdIndex GSI)
+    // 第四階段：VideoProcessor IAM — connections table 的 dynamodb:Query（VideoIdIndex GSI）
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WsQueryConnections',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:Query'],
+        resources: [
+          connectionsTable.tableArn,
+          `${connectionsTable.tableArn}/index/*`,
+        ],
+      }),
+    );
+
+    // Phase 4: VideoProcessor IAM — execute-api:ManageConnections for PostToConnection
+    // Scoped to specific WebSocket API ARN — feature-prompt §4 Permission Rules, §6 Security Notes
+    // 第四階段：PostToConnection 所需的 execute-api:ManageConnections 權限
+    // 限定於特定 WebSocket API ARN — feature-prompt §4 Permission Rules, §6 Security Notes
+    executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WsManageConnections',
+        effect: iam.Effect.ALLOW,
+        actions: ['execute-api:ManageConnections'],
+        resources: [
+          this.formatArn({
+            service: 'execute-api',
+            resource: this.webSocketApi.apiId,
+            resourceName: 'prod/*',
+          }),
+        ],
+      }),
+    );
+
+    // ── Phase 4: CloudFormation Outputs ──────────────────────────────────────
+    new cdk.CfnOutput(this, 'WebSocketUrl', {
+      value: this.webSocketStage.url,
+      description: 'WebSocket API URL — set as VITE_WS_URL in frontend/.env',
+      exportName: 'VedioServiceStep4-WebSocketUrl',
+    });
+
+    new cdk.CfnOutput(this, 'WebSocketCallbackUrl', {
+      value: this.webSocketStage.callbackUrl,
+      description: 'WebSocket callback URL used by VideoProcessor for PostToConnection',
+      exportName: 'VedioServiceStep4-WebSocketCallbackUrl',
     });
   }
 }

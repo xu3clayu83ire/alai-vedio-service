@@ -34,6 +34,7 @@ function buildStacks() {
     publicBucket: storageStack.publicBucket,
     videoQueue: dataStack.videoQueue,
     videosTable: dataStack.videosTable,
+    connectionsTable: dataStack.connectionsTable,
   });
   return {
     storageTemplate: Template.fromStack(storageStack),

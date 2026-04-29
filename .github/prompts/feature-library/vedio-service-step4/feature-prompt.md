@@ -159,18 +159,46 @@ BackendStack (extended)
 
 ### Vue WebSocket Client Logic
 
+**Phase state machine** (replaces the single `uploading: boolean` from Phase 3):
+
 ```typescript
-// After receiving videoId from GET /upload-url:
-const ws = new WebSocket(`${import.meta.env.VITE_WS_URL}?videoId=${videoId}`);
-ws.onmessage = (event) => {
-  const data = JSON.parse(event.data);
-  if (data.status === "COMPLETED") {
-    showCompletionNotification(data);
-    ws.close();
-  }
-};
-ws.onerror = () => { /* fall back to polling if needed */ };
+// VideoUploader.vue — phase state machine
+type Phase = 'idle' | 'uploading' | 'waiting' | 'completed' | 'error';
+const phase = ref<Phase>('idle');
+const currentVideoId = ref('');
 ```
+
+**Two-step UI pattern** (ensures async waiting is visually apparent):
+1. Upload progress bar → S3 POST completes → transition to `waiting`
+2. `waiting` displays: ✓ Upload complete row **+** spinner "Processing video on server…" simultaneously
+3. WebSocket `COMPLETED` message arrives → transition to `completed`
+4. `completed` displays: ✓ Upload complete row **+** ✓ Processing complete row
+
+```typescript
+// After S3 upload succeeds (httpStatus 204/200):
+currentVideoId.value = videoId;
+phase.value = 'waiting';          // ← show spinner; keep button disabled
+openProcessingWs(videoId);        // ← open WS; does NOT block the UI
+
+function openProcessingWs(videoId: string): void {
+  const wsUrl = import.meta.env.VITE_WS_URL;
+  if (!wsUrl) { phase.value = 'completed'; return; }  // fallback for dev
+
+  const ws = new WebSocket(`${wsUrl}?videoId=${videoId}`);
+  ws.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    if (data.status === 'COMPLETED') {
+      phase.value = 'completed';  // ← spinner → ✓ tick
+      ws.close();
+    }
+  };
+  ws.onerror = () => { if (phase.value === 'waiting') phase.value = 'completed'; };
+  ws.onclose = () => { if (phase.value === 'waiting') phase.value = 'completed'; };
+}
+```
+
+- **Design Rationale / 設計理由**: Single `status` string with `statusClass` caused blue→green flash and no visible async gap. Phase state machine makes the server-side processing wait explicit and eliminates message overlap.
+- **Fallback / 降級**: If `VITE_WS_URL` is not set (dev without WebSocket), `phase` jumps directly to `completed`.
 
 - **Suggested Components / 建議組件**: AWS API Gateway WebSocket, AWS Lambda (connect/disconnect/videoProcessor), Amazon DynamoDB (connections table), Vue 3 WebSocket client.
 - **Integration Notes / 整合備註**:

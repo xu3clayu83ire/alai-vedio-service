@@ -1,17 +1,19 @@
-// VideoProcessor Lambda Handler — Phase 2: SQS + DynamoDB
-// VideoProcessor Lambda 處理器 — 第二階段：SQS + DynamoDB
+// VideoProcessor Lambda Handler — Phase 4: Multi-resolution + WebSocket Notification
+// VideoProcessor Lambda 處理器 — 第四階段：多解析度轉檔 + WebSocket 即時通知
 //
 // Purpose: Consume SQS messages (each wrapping an S3 ObjectCreated event),
-//          download the .mp4 from S3 source bucket, extract thumbnail via FFmpeg,
-//          upload thumbnail.jpg to S3 public bucket, and persist status to DynamoDB.
+//          download the .mp4 from S3 source bucket, run FFmpeg in a single invocation
+//          to produce 720p.mp4, 480p.mp4, and thumbnail.jpg, upload all outputs to S3
+//          public bucket, persist status to DynamoDB, and push a WebSocket notification.
 //
 // 目的：消費 SQS 訊息（每則包含 S3 ObjectCreated 事件），從 S3 來源桶下載 .mp4，
-//      透過 FFmpeg 提取縮圖，將 thumbnail.jpg 上傳至 S3 公開桶，並將狀態持久化至 DynamoDB。
+//      以單次 FFmpeg 呼叫同時產出 720p.mp4、480p.mp4 與 thumbnail.jpg，
+//      上傳所有輸出至 S3 公開桶，將狀態持久化至 DynamoDB，並推送 WebSocket 通知。
 //
 // FFmpeg binary: /opt/bin/ffmpeg (provided by FFmpeg Lambda Layer)
 // FFmpeg binary：/opt/bin/ffmpeg（由 FFmpeg Lambda Layer 提供）
 //
-// Referenced feature: feature-library/vedio-service-step2/feature-prompt.md §3, §4, §5, §6
+// Referenced feature: feature-library/vedio-service-step4/feature-prompt.md §3, §4, §5, §6
 
 import type { SQSEvent, SQSRecord } from 'aws-lambda';
 import {
@@ -20,9 +22,13 @@ import {
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  ApiGatewayManagementApiClient,
+  PostToConnectionCommand,
+} from '@aws-sdk/client-apigatewaymanagementapi';
 import { execFileSync } from 'child_process';
-import { createWriteStream, readFileSync, unlinkSync, existsSync } from 'fs';
+import { createWriteStream, readFileSync, createReadStream, unlinkSync, existsSync } from 'fs';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
 
@@ -37,6 +43,10 @@ const ddb = DynamoDBDocumentClient.from(ddbClient);
 const OUTPUT_BUCKET = process.env.OUTPUT_BUCKET!;
 const TABLE_NAME = process.env.TABLE_NAME!;
 const THUMBNAIL_AT_SEC = parseInt(process.env.THUMBNAIL_AT_SEC ?? '1', 10);
+// Phase 4: WebSocket callback URL and connections table
+// 第四階段：WebSocket callback URL 與 connections table
+const WS_ENDPOINT = process.env.WS_ENDPOINT;
+const CONNECTIONS_TABLE = process.env.CONNECTIONS_TABLE;
 
 // FFmpeg binary path from the Lambda Layer
 // Lambda Layer 提供的 FFmpeg binary 路徑
@@ -44,8 +54,12 @@ const FFMPEG_PATH = '/opt/bin/ffmpeg';
 
 // Temporary file paths within Lambda ephemeral storage (/tmp)
 // Lambda 暫存儲存中的暫存檔案路徑（/tmp）
+// Phase 4: ephemeral storage increased to 2048 MB to handle two output files
+// 第四階段：暫存儲存增加至 2048 MB 以容納兩個輸出檔案
 const TMP_INPUT = '/tmp/input.mp4';
 const TMP_THUMB = '/tmp/thumbnail.jpg';
+const TMP_720P = '/tmp/720p.mp4';
+const TMP_480P = '/tmp/480p.mp4';
 
 // Maximum allowed input file size: 400 MB
 // 最大允許輸入檔案大小：400 MB
@@ -74,6 +88,8 @@ interface VideoRecord {
   status: VideoStatus;
   s3Key: string;          // original source key
   thumbnailKey?: string;  // output key on success
+  output720pKey?: string; // Phase 4: 720p transcoded output key
+  output480pKey?: string; // Phase 4: 480p transcoded output key
   errorMessage?: string;  // populated on FAILED
   createdAt: string;      // ISO 8601
   processedAt?: string;   // ISO 8601, on COMPLETED or FAILED
@@ -230,37 +246,76 @@ async function processRecord(record: SQSRecord): Promise<void> {
 
     log({ level: 'INFO', event: 'download_complete', videoId, sizeBytes: contentLength });
 
-    // ── 6. Extract thumbnail via FFmpeg ──────────────────────────────────────
+    // ── 6. Run FFmpeg: multi-resolution + thumbnail in single invocation ─────
+    // feature-prompt §4 Rule 3: single FFmpeg call with -filter_complex for 720p+480p
+    // feature-prompt §6 Architecture: -filter_complex "[0:v]split=2[v1][v2]"
+    // 單次 FFmpeg 呼叫，使用 filter_complex 同時產出 720p、480p 與縮圖
     log({ level: 'INFO', event: 'ffmpeg_start', videoId, thumbnailAtSec: THUMBNAIL_AT_SEC });
 
     execFileSync(FFMPEG_PATH, [
-      '-ss', String(THUMBNAIL_AT_SEC),
       '-i', TMP_INPUT,
-      '-vframes', '1',
-      '-q:v', '2',
-      '-y',
-      TMP_THUMB,
+      '-filter_complex', '[0:v]split=2[v1][v2]',
+      '-map', '[v1]', '-vf', 'scale=1280:720', '-c:v', 'libx264', '-crf', '23', '-y', TMP_720P,
+      '-map', '[v2]', '-vf', 'scale=854:480', '-c:v', 'libx264', '-crf', '23', '-y', TMP_480P,
+      '-ss', String(THUMBNAIL_AT_SEC), '-vframes', '1', '-q:v', '2', '-y', TMP_THUMB,
     ]);
 
     log({ level: 'INFO', event: 'ffmpeg_complete', videoId });
 
-    // ── 7. Upload thumbnail.jpg to S3 public bucket ──────────────────────────
+    // ── 7. Upload outputs to S3 public bucket ────────────────────────────────
+    // Use streams for video files to avoid loading large files into memory
+    // 使用串流上傳影片檔案，避免將大型檔案完整載入記憶體
+    const output720pKey = `outputs/${videoId}/720p.mp4`;
+    const output480pKey = `outputs/${videoId}/480p.mp4`;
     thumbnailKey = `thumbnails/${videoId}.jpg`;
-    const thumbData = readFileSync(TMP_THUMB);
 
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: OUTPUT_BUCKET,
-        Key: thumbnailKey,
-        Body: thumbData,
-        ContentType: 'image/jpeg',
-      }),
-    );
+    await Promise.all([
+      s3.send(
+        new PutObjectCommand({
+          Bucket: OUTPUT_BUCKET,
+          Key: output720pKey,
+          Body: createReadStream(TMP_720P),
+          ContentType: 'video/mp4',
+        }),
+      ),
+      s3.send(
+        new PutObjectCommand({
+          Bucket: OUTPUT_BUCKET,
+          Key: output480pKey,
+          Body: createReadStream(TMP_480P),
+          ContentType: 'video/mp4',
+        }),
+      ),
+      s3.send(
+        new PutObjectCommand({
+          Bucket: OUTPUT_BUCKET,
+          Key: thumbnailKey,
+          Body: readFileSync(TMP_THUMB),
+          ContentType: 'image/jpeg',
+        }),
+      ),
+    ]);
 
-    log({ level: 'INFO', event: 'upload_complete', videoId, thumbnailKey });
+    log({ level: 'INFO', event: 'upload_complete', videoId, thumbnailKey, output720pKey, output480pKey });
 
     // ── 8. Write COMPLETED status to DynamoDB ────────────────────────────────
-    await writeCompleted(videoId, thumbnailKey);
+    await writeCompleted(videoId, thumbnailKey, output720pKey, output480pKey);
+
+    // ── 9. Push WebSocket notification ───────────────────────────────────────
+    // feature-prompt §4 Rule 1: catch GoneException silently — not an SQS retry error
+    // 靜默處理 GoneException — 不觸發 SQS 重試 — feature-prompt §4 Rule 1
+    if (WS_ENDPOINT && CONNECTIONS_TABLE) {
+      const connectionId = await findConnectionId(videoId);
+      if (connectionId) {
+        await pushWebSocketNotification(connectionId, {
+          status: 'COMPLETED',
+          thumbnailKey,
+          outputs: [output720pKey, output480pKey],
+        });
+      } else {
+        log({ level: 'INFO', event: 'ws_no_connection', videoId, reason: 'No active WebSocket connection found' });
+      }
+    }
 
     const durationMs = Date.now() - startMs;
     log({ level: 'INFO', event: 'record_complete', videoId, thumbnailKey, durationMs, status: 'COMPLETED' });
@@ -291,26 +346,36 @@ async function processRecord(record: SQSRecord): Promise<void> {
   } finally {
     cleanupTempFile(TMP_INPUT);
     cleanupTempFile(TMP_THUMB);
+    cleanupTempFile(TMP_720P);
+    cleanupTempFile(TMP_480P);
   }
 }
 
 // ── DynamoDB helpers ──────────────────────────────────────────────────────────
 
-async function writeCompleted(videoId: string, thumbnailKey: string): Promise<void> {
+async function writeCompleted(
+  videoId: string,
+  thumbnailKey: string,
+  output720pKey: string,
+  output480pKey: string,
+): Promise<void> {
   await ddb.send(
     new UpdateCommand({
       TableName: TABLE_NAME,
       Key: { videoId },
-      UpdateExpression: 'SET #s = :s, thumbnailKey = :tk, processedAt = :pa',
+      UpdateExpression:
+        'SET #s = :s, thumbnailKey = :tk, output720pKey = :o720, output480pKey = :o480, processedAt = :pa',
       ExpressionAttributeNames: { '#s': 'status' },
       ExpressionAttributeValues: {
         ':s': 'COMPLETED' as VideoStatus,
         ':tk': thumbnailKey,
+        ':o720': output720pKey,
+        ':o480': output480pKey,
         ':pa': new Date().toISOString(),
       },
     }),
   );
-  log({ level: 'INFO', event: 'ddb_completed_written', videoId, thumbnailKey });
+  log({ level: 'INFO', event: 'ddb_completed_written', videoId, thumbnailKey, output720pKey, output480pKey });
 }
 
 async function writeFailed(videoId: string, errorMessage: string): Promise<void> {
@@ -343,5 +408,75 @@ function cleanupTempFile(filePath: string): void {
     }
   } catch {
     log({ level: 'WARN', event: 'cleanup_failed', filePath });
+  }
+}
+
+// ── Phase 4: WebSocket helpers ────────────────────────────────────────────────
+
+/**
+ * Query the connections table GSI to find the connectionId for a given videoId.
+ * 透過 connections table 的 GSI 查詢指定 videoId 對應的 connectionId。
+ */
+async function findConnectionId(videoId: string): Promise<string | undefined> {
+  if (!CONNECTIONS_TABLE) return undefined;
+  try {
+    const result = await ddb.send(
+      new QueryCommand({
+        TableName: CONNECTIONS_TABLE,
+        IndexName: 'VideoIdIndex',
+        KeyConditionExpression: 'videoId = :vid',
+        ExpressionAttributeValues: { ':vid': videoId },
+        Limit: 1,
+      }),
+    );
+    const item = result.Items?.[0] as { connectionId?: string } | undefined;
+    return item?.connectionId;
+  } catch (err) {
+    log({
+      level: 'WARN',
+      event: 'connections_query_failed',
+      videoId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Push a WebSocket message via PostToConnection.
+ * Silently ignores GoneException (client already disconnected).
+ * 透過 PostToConnection 推送 WebSocket 訊息。
+ * 靜默忽略 GoneException（客戶端已斷線）— feature-prompt §4 Rule 1。
+ */
+async function pushWebSocketNotification(
+  connectionId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  if (!WS_ENDPOINT) return;
+  const wsClient = new ApiGatewayManagementApiClient({ endpoint: WS_ENDPOINT });
+  try {
+    await wsClient.send(
+      new PostToConnectionCommand({
+        ConnectionId: connectionId,
+        Data: Buffer.from(JSON.stringify(payload)),
+      }),
+    );
+    log({ level: 'INFO', event: 'ws_push_sent', connectionId });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : '';
+    if (errName === 'GoneException') {
+      // Client disconnected before processing completed — not an error
+      // 客戶端在處理完成前斷線 — 不視為錯誤
+      log({ level: 'INFO', event: 'ws_client_gone', connectionId });
+    } else {
+      // Log but do NOT rethrow — push failure must not trigger SQS retry
+      // 記錄但不重新拋出 — 推送失敗不得觸發 SQS 重試
+      log({
+        level: 'WARN',
+        event: 'ws_push_failed',
+        connectionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }
