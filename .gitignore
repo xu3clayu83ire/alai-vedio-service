@@ -2,6 +2,8 @@
 .github/**
 !.github/prompts/
 !.github/prompts/feature-library/
+!.github/prompts/feature-library/frontend-ui-redesign/
+!.github/prompts/feature-library/frontend-ui-redesign/**
 !.github/prompts/feature-library/vedio-service-step1/
 !.github/prompts/feature-library/vedio-service-step1/**
 !.github/prompts/feature-library/vedio-service-step2/
